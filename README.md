@@ -19,7 +19,6 @@ Implementado:
 - **Carril de solos y tablatura (`songs tab-export`):** parsea tablatura ASCII y pentagramas numéricos de PDFs Guitar Pro y exporta a **alphaTex (`.atex`)** o bloques `{start_of_tab}` para Campfire.
 - **Búsqueda web asistida (`songs search-tabs`):** genera consultas y rankea candidatos de cifras/tablaturas respetando `robots.txt` y sin evadir CAPTCHAs; requiere aprobación humana.
 - **Revisión y propuestas de fusión (`songs review`) + skills en `skills/`:** reportes de solo lectura para limpiar OCR de video, analizar tutoriales hablados y comparar conflictos entre fuentes sin modificar archivos canónicos.
-- Piloto **Ódiame** (`songs/odiame/`) validado y confirmado visualmente en Campfire sin desfase.
 
 Opcional para uso futuro:
 
@@ -57,35 +56,31 @@ songs review songs/<id> [--out propuesta.md]                          # propuest
 songs search-tabs "<título>" [--artist "<artista>"] [--kind tab]      # busca y rankea candidatos respetando robots.txt
 songs tab-export <archivo.pdf|txt|md> --format alphatex|chordpro      # convierte tablatura a alphaTex o ChordPro
 songs list songs                                                      # lista canciones, versiones y exportaciones
-songs check songs/odiame                                              # valida sin escribir archivos
-songs build songs/odiame                                              # valida y escribe exports/*.cho + report.md
-songs parse songs/odiame/sources/texto-corregido.txt --font Arial     # borrador del parser
+songs check songs/<id>                                                # valida sin escribir archivos
+songs build songs/<id>                                                # valida y escribe exports/*.cho + report.md
+songs parse <fuente.txt> --font Arial                                 # borrador del parser de cifras de texto
 ```
 
 `build` falla con código de salida 1 si hay errores y **no escribe nada** en ese caso. Las exportaciones obsoletas (`<song>--*.cho`) se eliminan al reconstruir. Un build válido para publicar debe mostrar `0 error(es), 0 advertencia(s)` en `songs check` y en el reporte.
 
 ### Salida para Campfire
 
-Las exportaciones se abren directamente en Campfire. Para Ódiame:
+Las exportaciones se generan bajo `songs/<id>/exports/` con el patrón `<id>--<version>--<idioma>--<variante>.cho` y se abren directamente en Campfire.
 
-- `exports/odiame--rayna-cover--es--sol.cho` — variante del video (Sol en «Que tan sólo se odia lo querido»), por defecto. Se muestra como «Ódiame (Video · Sol)».
-- `exports/odiame--rayna-cover--es--do.cho` — variante original (Do en esa misma línea). Se muestra como «Ódiame (Original · Do)».
+Cuando una misma versión tiene varias variantes de acorde o pistas de letra, cada archivo lleva un `{subtitle}` distinto (separado por ` · `) para diferenciarlas en la biblioteca de Campfire, que compone el nombre visible como `{title} ({subtitle})`.
 
-Son **una versión con dos variantes de acorde**, no dos versiones ni dos arreglos. Los archivos difieren solo en las dos apariciones de esa línea del estribillo y en el comentario de cabecera; el subtítulo es lo que las distingue en la biblioteca de Campfire.
-
-Las directivas usadas (`title`, `subtitle`, `composer`, `key`, `time`, `comment`, `start_of_verse: …`, `start_of_chorus: …`) son las que entiende el parser ChordPro incluido en Campfire. Campfire compone el nombre visible como `{title} ({subtitle})`.
+Las directivas emitidas (`title`, `subtitle`, `artist`, `composer`, `key`, `time`, `tempo`, `capo`, `comment`, `start_of_verse`, `start_of_chorus`, `start_of_bridge`, `start_of_intro`, `start_of_outro`, `start_of_pre_chorus`, `start_of_solo`, `start_of_instrumental`, `start_of_tab`) están alineadas con el parser ChordPro de Campfire.
 
 ## Estructura del proyecto
 
 ```text
 songs/
-  odiame/
+  <id>/
     song.yaml                  # identidad, notas, fuentes y referencia a versiones
     sources/                   # originales inmutables (texto, PDF, DOCX, video, audio, …)
-      texto-corregido.txt
     extracted/                 # evidencia estructurada generada por adaptadores de ingesta
     versions/
-      rayna-cover.yaml         # grilla de acordes + letras alineadas + metadatos
+      <version>.yaml           # grilla de acordes + letras alineadas + metadatos
     exports/                   # generado por `songs build`
     report.md                  # generado por `songs build`
 src/songcurator/
@@ -184,21 +179,13 @@ Advertencias (no bloquean): versión sin fuentes declaradas, fuente sin `path` n
 
 La validación offline no sustituye la prueba final: **abrir el `.cho` en Campfire** sigue siendo el control de compatibilidad de referencia.
 
-## Búsqueda en web y agentes (diseño previsto)
+## Skills de curación
 
-La búsqueda de tablaturas y la interpretación de tutoriales hablados se harán con skills de agente con herramientas acotadas:
+En `skills/` se incluyen las 4 skills operativas para asistir la curación con herramientas acotadas:
 
 - `buscar-tablatura`: genera consultas, guarda candidatos con URL/sitio/fecha, respeta sitios que prohíben lectura automatizada y devuelve candidatos rankeados con evidencia; no aprueba.
-- `leer-tutorial-hablado`: recibe transcripción ASR + candidatos de acordes/beats + letra conocida y propone estructura y dudas.
-- `revisar-overlay`: limpia OCR de acordes/letra en cuadros de video.
-- `proponer-fusion`: explica conflictos entre fuentes y propone una resolución.
+- `leer-tutorial-hablado`: analiza transcripciones ASR/VTT + acordes/cejilla/compás mencionados y propone estructura y dudas.
+- `revisar-overlay`: audita y propone limpieza de OCR de acordes/letra extraído de cuadros de video.
+- `proponer-fusion`: explica conflictos entre fuentes y propone variantes o una resolución.
 
-Ninguna skill escribe directamente los archivos canónicos ni el `.cho` final: producen evidencia o propuestas que pasan por curación y por el validador.
-
-## Piloto Ódiame
-
-- **Fuente principal:** `sources/texto-corregido.txt` (copia íntegra del Google Doc enlazado en el tutorial, Arial 11, idioma `es`).
-- **Referencias:** cover de Rayna (`JOJr0iryoLk`) y tutorial de Rayna (`Psbzkr1xrKQ`), registrados como fuentes pendientes de extracción.
-- **Estructura:** estrofa 1 ×2 → estribillo → estrofa 2 ×2 → estribillo.
-- **Variantes:** `sol` (video, por defecto) y `do` (original, según la nota del texto).
-- **Decisiones y dudas:** ver `songs/odiame/report.md`, sección «Pendiente de revisión».
+Ninguna skill escribe directamente los archivos canónicos ni el `.cho` final: producen evidencia o propuestas que pasan por revisión humana y por el validador.
