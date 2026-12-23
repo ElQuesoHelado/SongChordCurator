@@ -8,7 +8,8 @@ La regla central: **Campfire es la capa de lectura y reproducción; este reposit
 
 Implementado:
 
-- **Ingesta genérica multi-formato y en lote** (`songs ingest` / `songs ingest-bulk` / `songs add-source` / `songs doctor`): acepta cualquier canción individual o una carpeta completa (p. ej. una bóveda de Obsidian o biblioteca de tabs) sin formato prioritario — texto plano (`.txt`), Markdown (`.md`, incluidos *stubs* con enlaces de YouTube/Google Docs), ChordPro (`.cho`, incluida re-importación desde Campfire), `.docx` (detección real de tipografía desde `word/styles.xml`), `.pdf` (cifra de texto, partitura/tablatura Guitar Pro con `pdffonts`/`pdftotext` y OCR con `tesseract` para escaneos), páginas web y Google Docs (con respeto a `robots.txt`), videos de YouTube y locales (OCR de overlay con cajas geométricas de `tesseract tsv` + `ffmpeg` + enlaces de descripción) y audio/tutoriales hablados (subtítulos VTT, ASR local `faster-whisper`/`whisper`/`whisper-cli`, análisis acústico de cromagrama/acordes/tonalidad con corroboración voz+audio y sugerencia de referencias externas vía `songs review --find-refs`).
+- **Flujo agentic en dos fases (`songs plan` → `songs apply-plan`) + skill `curar-lote`:** recibí una carpeta, archivos sueltos o una lista de links heterogéneos, generá primero un **plan tentativo editable (`plan.yaml` + tabla Markdown)** canción por canción (tipos, enlaces/versiones candidatas con título y duración opcional vía `--probe-links`, tabs, apuntes flojos y notas omitidas) y, recién tras aprobación humana, generá los `.cho`, `.atex` y propuestas `proposals/review.md`.
+- **Ingesta genérica multi-formato y en lote** (`songs ingest` / `songs ingest-bulk` / `songs add-source` / `songs doctor`): acepta cualquier canción individual o una carpeta completa (p. ej. una bóveda de Obsidian o biblioteca de tabs) sin formato prioritario — texto plano (`.txt`), Markdown (`.md`, incluidos *stubs* con enlaces de YouTube/Google Docs), ChordPro (`.cho`, incluida re-importación desde Campfire), `.docx` (detección real de tipografía desde `word/styles.xml`), `.pdf` (cifra de texto, partitura/tablatura Guitar Pro con `pdffonts`/`pdftotext` y OCR con `tesseract` para escaneos), páginas web y Google Docs (con respeto a `robots.txt`), videos de YouTube y locales (OCR de overlay con cajas geométricas de `tesseract tsv` + `ffmpeg` + enlaces de descripción) y audio/tutoriales hablados (subtítulos VTT, ASR local `faster-whisper`/`whisper`/`whisper-cli`, análisis acústico de cromagrama/acordes/tonalidad + **estimación de voicing/trastes por pitch exacto con `{define}` para Campfire** + corroboración voz+audio y sugerencia de referencias externas vía `songs review --find-refs`).
 - **Reconciliación multi-fuente:** copia originales inmutables en `sources/` con SHA-256, guarda evidencia estructurada en `extracted/<fuente>.json`, compara fuentes entre sí, documenta conflictos en `review`, crea variantes automáticas ante divergencias armónicas limpias y genera el borrador canónico.
 - Modelo canónico: canción → versiones → secciones (grilla de acordes + secciones vocales, instrumentales y de tablatura `{start_of_tab}`) → pistas de letra.
 - Varias **variantes de acorde** por versión (p. ej. Sol vs. Do en una misma línea) y varias **pistas de letra** por versión (pensado para versiones en varios idiomas sobre la misma armonía).
@@ -50,6 +51,8 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 
 ```bash
 songs doctor                                                          # verifica herramientas locales opcionales
+songs plan <carpeta-archivo-o-lista...> [--probe-links] --out plan.yaml
+songs apply-plan plan.yaml --out songs                                # ejecuta solo las canciones aprobadas del plan
 songs ingest <archivo-o-url> [<otra-fuente> ...] [--ocr-crop bottom] [--build]
 songs ingest-bulk <carpeta> [--dry-run] [--as-draft] [--follow-links] [--export-tabs] [--build]
 songs add-source songs/<id> <archivo-o-url>                           # suma una fuente inmutable sin sobrescribir versiones
@@ -112,12 +115,12 @@ src/songcurator/
   review.py                    # propuestas de revisión/fusión en Markdown (solo lectura)
   builder.py                   # check / build / limpieza de exportaciones
   report.py                    # reporte de curación
-  cli.py                       # interfaz de línea de comandos (`ingest`, `ingest-bulk`, `add-source`, `review`, `search-tabs`, `tab-export`, `doctor`, `check`, `build`, `parse`, `list`)
-  ingest/                      # pipeline genérico multi-formato (contract, layout_detect, chords_text, chordpro_in, docx_in, pdf_in, web_in, video_in, audio_in, audio_chords, tab_search, reconcile, pipeline, bulk)
+  cli.py                       # interfaz de línea de comandos (`plan`, `apply-plan`, `ingest`, `ingest-bulk`, `add-source`, `review`, `search-tabs`, `tab-export`, `doctor`, `check`, `build`, `parse`, `list`)
+  ingest/                      # pipeline genérico multi-formato (contract, layout_detect, chords_text, chordpro_in, docx_in, pdf_in, web_in, video_in, audio_in, audio_chords, tab_search, reconcile, pipeline, bulk, planner)
 docs/
-  bulk-ingest.md               # guía detallada de uso en lote (`songs ingest-bulk`)
-skills/                        # skills operativas (buscar-tablatura, leer-tutorial-hablado, revisar-overlay, proponer-fusion)
-tests/                         # suite unittest (64 tests)
+  bulk-ingest.md               # guía detallada de uso en lote y flujo agentic (`songs plan` / `songs ingest-bulk`)
+skills/                        # skills operativas (curar-lote, buscar-tablatura, leer-tutorial-hablado, revisar-overlay, proponer-fusion)
+tests/                         # suite unittest (66 tests)
 AGENTS.md                      # contexto operativo y decisiones para agentes
 ```
 
@@ -201,10 +204,11 @@ La validación offline no sustituye la prueba final: **abrir el `.cho` en Campfi
 
 ## Skills de curación
 
-En `skills/` se incluyen las 4 skills operativas para asistir la curación con herramientas acotadas:
+En `skills/` se incluyen las 5 skills operativas para uso agentic con herramientas acotadas:
 
+- `curar-lote`: orquestador en dos fases — recibe carpetas o listas de links, genera el plan tentativo (`songs plan`) con versiones/tipos/tabs y tras aprobación humana ejecuta `songs apply-plan` y coordina la curación.
 - `buscar-tablatura`: genera consultas, guarda candidatos con URL/sitio/fecha, respeta sitios que prohíben lectura automatizada y devuelve candidatos rankeados con evidencia; no aprueba.
-- `leer-tutorial-hablado`: analiza transcripciones ASR/VTT + acordes/cejilla/compás mencionados y propone estructura y dudas.
+- `leer-tutorial-hablado`: analiza transcripciones ASR/VTT + análisis acústico de acordes/voicings por pitch + referencias externas y propone estructura y dudas.
 - `revisar-overlay`: audita y propone limpieza de OCR de acordes/letra extraído de cuadros de video.
 - `proponer-fusion`: explica conflictos entre fuentes y propone variantes o una resolución.
 

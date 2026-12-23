@@ -11,10 +11,15 @@ from .ingest import (
     IngestError,
     IngestOptions,
     add_sources_to_song,
+    apply_curation_plan,
+    build_curation_plan,
     doctor_status,
     ingest_bulk,
     ingest_song,
+    load_plan_yaml,
     render_bulk_report,
+    render_plan_markdown,
+    save_plan_yaml,
 )
 from .ingest.tab_search import render_search_markdown, search_tabs
 from .metrics import LayoutError, get_layout
@@ -229,6 +234,67 @@ def _cmd_ingest_bulk(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def _cmd_plan(args: argparse.Namespace) -> int:
+    try:
+        plan = build_curation_plan(
+            args.inputs,
+            group_mode=args.group,
+            probe_links=args.probe_links,
+            as_draft=not args.strict,
+            language=args.language,
+            tag=args.tag,
+            only=args.only,
+            exclude=args.exclude,
+        )
+    except IngestError as exc:
+        print(f"[error] {exc}", file=sys.stderr)
+        return 2
+
+    if args.out:
+        saved = save_plan_yaml(plan, Path(args.out))
+        print(f"Plan editable guardado en {saved} ({len(plan.songs)} entrada(s)).")
+    md = render_plan_markdown(plan)
+    if args.md:
+        md_path = Path(args.md)
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(md, encoding="utf-8")
+        print(f"Resumen Markdown guardado en {md_path}.")
+    print(md)
+    return 0
+
+
+def _cmd_apply_plan(args: argparse.Namespace) -> int:
+    try:
+        plan = load_plan_yaml(Path(args.plan_file))
+        results = apply_curation_plan(
+            plan,
+            Path(args.out),
+            build=not args.no_build,
+            force=args.force,
+            write_review=not args.no_review,
+        )
+    except (IngestError, OSError) as exc:
+        print(f"[error] {exc}", file=sys.stderr)
+        return 2
+
+    print(f"Plan aplicado ({len(results)} entrada(s)):")
+    failed = 0
+    for item in results:
+        extra: list[str] = []
+        if item.exports:
+            extra.append(f"{len(item.exports)} .cho")
+        if item.tab_exports:
+            extra.append(f"{len(item.tab_exports)} .atex")
+        if item.proposal_path:
+            extra.append(f"review={item.proposal_path.name}")
+        suffix = f" ({', '.join(extra)})" if extra else ""
+        print(f"  - {item.song_id}: {item.status}{suffix}")
+        if item.error:
+            failed += 1
+            print(f"      error: {item.error}")
+    return 1 if failed else 0
+
+
 def _cmd_add_source(args: argparse.Namespace) -> int:
     options = IngestOptions(
         language=args.language,
@@ -426,6 +492,37 @@ def build_parser() -> argparse.ArgumentParser:
     bulk_parser.add_argument("--force", action="store_true", help="re-importar canciones cuyo directorio ya exista")
     bulk_parser.add_argument("--report", help="guardar el reporte Markdown del lote en un archivo")
     bulk_parser.set_defaults(func=_cmd_ingest_bulk)
+
+    plan_parser = subparsers.add_parser(
+        "plan",
+        help="fase 1 (agentic/human-in-the-loop): analiza carpetas, archivos o listas de links y genera un plan tentativo editable",
+    )
+    plan_parser.add_argument("inputs", nargs="+", help="carpetas, archivos, listas de links o URLs")
+    plan_parser.add_argument("--out", help="guardar plan editable YAML (p. ej. plan.yaml)")
+    plan_parser.add_argument("--md", help="guardar resumen Markdown del plan")
+    plan_parser.add_argument("--group", choices=["auto", "folder", "file"], default="auto")
+    plan_parser.add_argument(
+        "--probe-links",
+        action="store_true",
+        help="consultar título/duración de enlaces YouTube con yt-dlp sin descargar videos",
+    )
+    plan_parser.add_argument("--strict", action="store_true", help="marcar cifras locales como strict en vez de borrador")
+    plan_parser.add_argument("--language", default="es")
+    plan_parser.add_argument("--tag", help="etiqueta opcional por defecto para las canciones del plan")
+    plan_parser.add_argument("--only", action="append")
+    plan_parser.add_argument("--exclude", action="append")
+    plan_parser.set_defaults(func=_cmd_plan)
+
+    apply_parser = subparsers.add_parser(
+        "apply-plan",
+        help="fase 2: ejecuta las canciones aprobadas de un plan.yaml y genera ChordPro/tabs/propuestas",
+    )
+    apply_parser.add_argument("plan_file", help="archivo plan.yaml previamente revisado")
+    apply_parser.add_argument("--out", default="songs", help="directorio destino de canciones (por defecto: songs)")
+    apply_parser.add_argument("--no-build", action="store_true", help="no ejecutar songs build automáticamente")
+    apply_parser.add_argument("--no-review", action="store_true", help="no generar proposals/review.md por canción")
+    apply_parser.add_argument("--force", action="store_true", help="reemplazar directorios existentes")
+    apply_parser.set_defaults(func=_cmd_apply_plan)
 
     add_parser = subparsers.add_parser(
         "add-source",

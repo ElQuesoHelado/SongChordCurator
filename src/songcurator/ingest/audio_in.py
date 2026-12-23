@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..sheet import ChordPlacement, is_chord
-from .audio_chords import AcousticAnalysis, analyze_audio_file
+from .audio_chords import AcousticAnalysis, analyze_audio_file, estimate_voicings_for_spoken_chords
 from .contract import (
     ExtractedDocument,
     ExtractionResult,
@@ -640,6 +640,8 @@ def ingest_audio_file(
         acoustic = analyze_audio_file(path, speech_intervals=speech_spans)
         if acoustic is not None:
             notes.extend(corroborate_spoken_and_acoustic(analysis, acoustic))
+            if analysis is not None and analysis.chords:
+                notes.extend(estimate_voicings_for_spoken_chords(path, analysis.chords))
             if acoustic.estimated_key and acoustic.key_confidence >= 0.45:
                 key_est = acoustic.estimated_key
             if acoustic.warning:

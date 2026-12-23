@@ -5,7 +5,16 @@ import unittest
 from pathlib import Path
 
 from songcurator.cli import main
-from songcurator.ingest import discover_bulk_plans, ingest_bulk, render_bulk_report
+from songcurator.ingest import (
+    apply_curation_plan,
+    build_curation_plan,
+    discover_bulk_plans,
+    ingest_bulk,
+    load_plan_yaml,
+    render_bulk_report,
+    render_plan_markdown,
+    save_plan_yaml,
+)
 from songcurator.model import load_song
 
 
@@ -153,6 +162,57 @@ class BulkIngestTests(unittest.TestCase):
             self.assertIn("give-it-away", text)
             self.assertIn("suck-my-kiss", text)
             self.assertNotIn("cancion-demo", text)
+
+    def test_two_phase_agentic_plan_and_apply(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vault = root / "vault"
+            vault.mkdir()
+            self._build_sample_vault(vault)
+
+            # Also create a multi-song link-list file.
+            links_file = root / "lista-links.md"
+            links_file.write_text(
+                "- Así fue: https://www.youtube.com/watch?v=w5KkKteJK8o\n"
+                "- Quiero perderme contigo: https://www.youtube.com/watch?v=3W6nOeJIIsI\n",
+                encoding="utf-8",
+            )
+
+            plan_yaml = root / "plan.yaml"
+            rc = main(["plan", str(vault), str(links_file), "--out", str(plan_yaml)])
+            self.assertEqual(rc, 0)
+            self.assertTrue(plan_yaml.is_file())
+
+            loaded = load_plan_yaml(plan_yaml)
+            by_id = {s.song_id: s for s in loaded.songs}
+            self.assertIn("cancion-demo", by_id)
+            self.assertIn("comfortably-numb", by_id)
+            self.assertIn("asi-fue", by_id)
+            self.assertIn("quiero-perderme-contigo", by_id)
+            self.assertFalse(by_id["presets-amp"].approved)
+            self.assertTrue(by_id["comfortably-numb"].export_tabs)
+            md = render_plan_markdown(loaded)
+            self.assertIn("Plan tentativo de curación", md)
+
+            # Edit plan.yaml to approve ONLY comfortably-numb (offline local test).
+            import yaml
+
+            raw = yaml.safe_load(plan_yaml.read_text(encoding="utf-8"))
+            for item in raw["songs"]:
+                item["approved"] = item["id"] == "comfortably-numb"
+                item["options"]["find_refs"] = False
+            plan_yaml.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+            out_songs = root / "songs"
+            rc2 = main(["apply-plan", str(plan_yaml), "--out", str(out_songs)])
+            self.assertEqual(rc2, 0)
+            # Only the approved song should exist in songs/!
+            self.assertTrue((out_songs / "comfortably-numb" / "song.yaml").is_file())
+            self.assertTrue(list((out_songs / "comfortably-numb" / "exports").glob("*.cho")))
+            self.assertTrue(list((out_songs / "comfortably-numb" / "exports").glob("*.atex")))
+            self.assertTrue((out_songs / "comfortably-numb" / "proposals" / "review.md").is_file())
+            self.assertFalse((out_songs / "cancion-demo").exists())
+            self.assertFalse((out_songs / "asi-fue").exists())
 
 
 if __name__ == "__main__":

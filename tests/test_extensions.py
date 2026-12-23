@@ -8,7 +8,13 @@ from unittest import mock
 
 from songcurator.cli import main
 from songcurator.ingest import IngestOptions, ingest_song
-from songcurator.ingest.audio_chords import AcousticAnalysis, AcousticChordSegment, analyze_audio_samples
+from songcurator.ingest.audio_chords import (
+    AcousticAnalysis,
+    AcousticChordSegment,
+    analyze_audio_samples,
+    estimate_voicing_for_segment,
+    generate_voicings_for_chord,
+)
 from songcurator.ingest.audio_in import (
     TranscriptSegment,
     corroborate_spoken_and_acoustic,
@@ -183,7 +189,7 @@ class ReviewAndSkillsTests(unittest.TestCase):
         self.assertFalse(_is_dark_frame(bytes([240] * 100)))
 
     def test_four_curation_skills_exist(self) -> None:
-        for name in ("buscar-tablatura", "leer-tutorial-hablado", "revisar-overlay", "proponer-fusion"):
+        for name in ("curar-lote", "buscar-tablatura", "leer-tutorial-hablado", "revisar-overlay", "proponer-fusion"):
             skill_file = ROOT / "skills" / name / "SKILL.md"
             self.assertTrue(skill_file.is_file(), f"Falta skill {name}")
 
@@ -255,6 +261,38 @@ class ReviewAndSkillsTests(unittest.TestCase):
         noise_res = analyze_audio_samples(noise, sample_rate=sr)
         self.assertEqual(noise_res.segments, ())
         self.assertIsNotNone(noise_res.warning)
+
+    def test_exact_pitch_distinguishes_c7_open_vs_high_fret_voicing(self) -> None:
+        import numpy as np
+
+        sr = 16000
+
+        def midi_to_hz(m: int) -> float:
+            return 440.0 * (2.0 ** ((m - 69) / 12.0))
+
+        def synth_midi(midis: list[int], dur_s: float = 2.0) -> np.ndarray:
+            t = np.linspace(0.0, dur_s, int(sr * dur_s), endpoint=False, dtype=np.float32)
+            sig = np.zeros_like(t)
+            for m in midis:
+                f = midi_to_hz(m)
+                sig += 0.60 * np.sin(2.0 * np.pi * f * t)
+                sig += 0.20 * np.sin(2.0 * np.pi * 2.0 * f * t)
+            return sig / (np.max(np.abs(sig)) + 1e-6) * 0.5
+
+        voicings = generate_voicings_for_chord("C7")
+        self.assertGreaterEqual(len(voicings), 3)
+
+        # Open C7 (x32310): C3=48, E3=52, Bb3=58, C4=60, E4=64
+        open_c7_audio = synth_midi([48, 52, 58, 60, 64])
+        open_ranked = estimate_voicing_for_segment(open_c7_audio, 0.0, 2.0, "C7", sample_rate=sr)
+        self.assertEqual(open_ranked[0].voicing.frets_str, "x32310")
+        self.assertIn("{define: C7 base-fret 1 frets x 3 2 3 1 0}", open_ranked[0].voicing.chordpro_define())
+
+        # High D7-shape C7 at fret 10 (xx-10-12-11-12): C4=60, G4=67, Bb4=70, E5=76
+        high_c7_audio = synth_midi([60, 67, 70, 76])
+        high_ranked = estimate_voicing_for_segment(high_c7_audio, 0.0, 2.0, "C7", sample_rate=sr)
+        self.assertEqual(high_ranked[0].voicing.frets_str, "x-x-10-12-11-12")
+        self.assertIn("traste 10", high_ranked[0].voicing.position_label)
 
     def test_spoken_slash_voicing_and_acoustic_corroboration(self) -> None:
         segs = [

@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..sheet import ChordPlacement, is_chord, normalize_latin_chord
-from .audio_chords import AcousticAnalysis, analyze_audio_file
+from .audio_chords import AcousticAnalysis, analyze_audio_file, estimate_voicings_for_spoken_chords
 from .audio_in import (
     TutorialAnalysis,
     corroborate_spoken_and_acoustic,
@@ -594,15 +594,19 @@ def ingest_local_video(
 
     # Acoustic chord & key corroboration when no clean visual overlay was found.
     acoustic: AcousticAnalysis | None = None
+    spoken_voicing_notes: list[str] = []
     if acoustic_fallback and (not observations or not any(o.paired_lines for o in observations)):
         acoustic = analyze_audio_file(path, speech_intervals=speech_spans)
         if acoustic is not None and acoustic.warning:
             issues.append(IngestIssue("warning", "audio-acoustic-note", acoustic.warning, path.name))
+        if tutorial_info is not None and tutorial_info.chords:
+            spoken_voicing_notes = estimate_voicings_for_spoken_chords(path, tutorial_info.chords)
 
     fallback_title = path.stem.replace("_", " ").replace("+", " ").strip()
     doc = _build_document_from_observations(
         observations,
         title=fallback_title or None,
+        extra_notes=spoken_voicing_notes,
         tutorial_info=tutorial_info,
         acoustic=acoustic,
     )
@@ -750,6 +754,8 @@ def download_and_ingest_youtube(
         acoustic = analyze_audio_file(video_file, speech_intervals=speech_spans)
         if acoustic is not None and acoustic.warning:
             issues.append(IngestIssue("warning", "audio-acoustic-note", acoustic.warning, base_id))
+        if tutorial_info is not None and tutorial_info.chords:
+            notes.extend(estimate_voicings_for_spoken_chords(video_file, tutorial_info.chords))
 
     doc = _build_document_from_observations(
         observations,

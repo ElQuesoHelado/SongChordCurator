@@ -170,3 +170,28 @@ Consejos para `--follow-links`:
 | `skipped-existing` | Ya existía `songs/<id>`; se respetó sin sobrescribir (usar `--force` para regenerar). |
 | `skipped-non-song` | Nota utilitaria sin acordes, tabs, enlaces ni letra suficiente. |
 | `failed` | Error puntual al procesar esa canción (detallado al final del reporte; el resto del lote continuó normalmente). |
+
+---
+
+## 6. Modo agentic en dos fases (`songs plan` → `songs apply-plan`)
+
+Si querés trabajar con un agente (usando la skill `skills/curar-lote/SKILL.md`) o revisar y ajustar **canción por canción** antes de generar ningún ChordPro:
+
+```bash
+# Fase 1: analizar carpetas, archivos y/o una lista de links sin tocar songs/
+.venv/bin/songs plan "/ruta/a/tu/carpeta" lista-links.md --probe-links --out plan.yaml
+```
+
+`plan.yaml` lista cada canción tentativa con:
+- su tipo detectado (`sheet`, `tab-pdf`, `stub-links`, `multi-source`, `url-list-item`, `skip`);
+- todos sus archivos y enlaces candidatos (con título y duración de YouTube cuando usás `--probe-links`, ideal para distinguir varias versiones de una misma canción);
+- la estrategia sugerida (`approved`, `follow_links`, `as_draft`, `export_tabs`, `no_ocr`, `ocr_crop`, `find_refs`).
+
+Después de editar o aprobar `plan.yaml` con el agente:
+
+```bash
+# Fase 2: generar solo las canciones con approved: true
+.venv/bin/songs apply-plan plan.yaml --out songs
+```
+
+Esto crea `songs/<id>/`, exporta los `.cho` y `.atex` aprobados y deja en cada canción un `proposals/review.md` listo para curación final.

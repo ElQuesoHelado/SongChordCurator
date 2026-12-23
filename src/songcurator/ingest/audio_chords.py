@@ -30,10 +30,57 @@ from .tools import run_tool, tool_path
 
 _NOTE_NAMES = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
 _SHARP_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+_OPEN_STRING_MIDI = (40, 45, 50, 55, 59, 64)  # Standard tuning E2 A2 D3 G3 B3 E4
+_NOTE_TO_PC = {
+    "C": 0, "B#": 0, "C#": 1, "Db": 1, "D": 2, "D#": 3, "Eb": 3,
+    "E": 4, "Fb": 4, "F": 5, "E#": 5, "F#": 6, "Gb": 6, "G": 7,
+    "G#": 8, "Ab": 8, "A": 9, "A#": 10, "Bb": 10, "B": 11, "Cb": 11,
+}
 
 # Krumhansl-Schmuckler key profiles (major and minor, rotated for all 12 roots).
 _KS_MAJOR = (6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88)
 _KS_MINOR = (6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17)
+
+
+@dataclass(frozen=True)
+class GuitarVoicing:
+    chord: str
+    frets: tuple[int | None, ...]  # 6 strings, low E -> high e (None = muted 'x')
+    position_label: str
+    midi_notes: tuple[int, ...]
+
+    @property
+    def frets_str(self) -> str:
+        vals = ["x" if f is None else str(f) for f in self.frets]
+        sep = "-" if any(f is not None and f >= 10 for f in self.frets) else ""
+        return sep.join(vals)
+
+    @property
+    def base_fret(self) -> int:
+        pressed = [f for f in self.frets if f is not None and f > 0]
+        if not pressed:
+            return 1
+        max_f = max(pressed)
+        return 1 if max_f <= 4 else min(pressed)
+
+    def chordpro_define(self) -> str:
+        bf = self.base_fret
+        parts: list[str] = []
+        for f in self.frets:
+            if f is None:
+                parts.append("x")
+            elif f == 0:
+                parts.append("0")
+            else:
+                parts.append(str(f - bf + 1))
+        return f"{{define: {self.chord} base-fret {bf} frets {' '.join(parts)}}}"
+
+
+@dataclass(frozen=True)
+class VoicingMatch:
+    voicing: GuitarVoicing
+    score: float
+    detected_pitches: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -55,6 +102,257 @@ class AcousticAnalysis:
     voiced_ratio: float
     notes: tuple[str, ...]
     warning: str | None = None
+    voicings: dict[str, tuple[VoicingMatch, ...]] | None = None
+
+
+def _midi_to_name(midi: int) -> str:
+    octave = (midi // 12) - 1
+    return f"{_NOTE_NAMES[midi % 12]}{octave}"
+
+
+def _frets_to_midi(frets: tuple[int | None, ...]) -> tuple[int, ...]:
+    return tuple(
+        _OPEN_STRING_MIDI[i] + f
+        for i, f in enumerate(frets)
+        if f is not None
+    )
+
+
+def _parse_chord_root_quality(chord: str) -> tuple[int, str] | None:
+    import re
+
+    head = chord.split("/")[0].strip()
+    m = re.match(r"^([A-G][#b]?)(m7|maj7|m|7)?$", head)
+    if not m:
+        return None
+    pc = _NOTE_TO_PC.get(m.group(1))
+    if pc is None:
+        return None
+    return pc, (m.group(2) or "")
+
+
+# Standard open guitar shapes (low E -> high e) where playable without barre.
+_OPEN_VOICINGS: dict[tuple[int, str], tuple[int | None, ...]] = {
+    (0, ""): (None, 3, 2, 0, 1, 0),       # C
+    (0, "7"): (None, 3, 2, 3, 1, 0),      # C7
+    (2, ""): (None, None, 0, 2, 3, 2),    # D
+    (2, "m"): (None, None, 0, 2, 3, 1),   # Dm
+    (2, "7"): (None, None, 0, 2, 1, 2),   # D7
+    (4, ""): (0, 2, 2, 1, 0, 0),          # E
+    (4, "m"): (0, 2, 2, 0, 0, 0),         # Em
+    (4, "7"): (0, 2, 0, 1, 0, 0),         # E7
+    (7, ""): (3, 2, 0, 0, 0, 3),          # G
+    (7, "7"): (3, 2, 0, 0, 0, 1),         # G7
+    (9, ""): (None, 0, 2, 2, 2, 0),       # A
+    (9, "m"): (None, 0, 2, 2, 1, 0),      # Am
+    (9, "7"): (None, 0, 2, 0, 2, 0),      # A7
+    (11, "7"): (None, 2, 1, 2, 0, 2),     # B7
+}
+
+# Movable CAGED shape templates relative to barre fret f:
+# (root_open_pc, label_prefix, offsets per string)
+_MOVABLE_SHAPES: dict[str, tuple[tuple[int, str, tuple[int | None, ...]], ...]] = {
+    "": (
+        (4, "cejilla forma E", (0, 2, 2, 1, 0, 0)),
+        (9, "cejilla forma A", (None, 0, 2, 2, 2, 0)),
+        (2, "posición aguda forma D", (None, None, 0, 2, 3, 2)),
+    ),
+    "m": (
+        (4, "cejilla forma Em", (0, 2, 2, 0, 0, 0)),
+        (9, "cejilla forma Am", (None, 0, 2, 2, 1, 0)),
+        (2, "posición aguda forma Dm", (None, None, 0, 2, 3, 1)),
+    ),
+    "7": (
+        (4, "cejilla forma E7", (0, 2, 0, 1, 0, 0)),
+        (9, "cejilla forma A7", (None, 0, 2, 0, 2, 0)),
+        (2, "posición aguda forma D7", (None, None, 0, 2, 1, 2)),
+        (0, "posición forma C7", (None, 3, 2, 3, 1, None)),
+    ),
+}
+
+
+def generate_voicings_for_chord(chord: str) -> list[GuitarVoicing]:
+    """Generate distinct open and movable fretboard voicings (frets 0..12) for a chord."""
+
+    parsed = _parse_chord_root_quality(chord)
+    if parsed is None:
+        return []
+    root_pc, qual = parsed
+    base_qual = "7" if qual == "7" else ("m" if qual.startswith("m") and qual != "maj7" else "")
+
+    voicings: list[GuitarVoicing] = []
+    seen_frets: set[tuple[int | None, ...]] = set()
+
+    open_shape = _OPEN_VOICINGS.get((root_pc, base_qual))
+    if open_shape is not None:
+        seen_frets.add(open_shape)
+        voicings.append(
+            GuitarVoicing(
+                chord=chord,
+                frets=open_shape,
+                position_label="posición abierta",
+                midi_notes=_frets_to_midi(open_shape),
+            )
+        )
+
+    for ref_pc, label, offsets in _MOVABLE_SHAPES.get(base_qual, ()):
+        shift = (root_pc - ref_pc) % 12
+        if shift == 0:
+            # Avoid duplicating open shapes; optionally include octave at fret 12 only if reasonable.
+            continue
+        if shift > 10:
+            continue
+        frets = tuple(None if o is None else o + shift for o in offsets)
+        if any(f is not None and f > 15 for f in frets):
+            continue
+        if frets in seen_frets:
+            continue
+        seen_frets.add(frets)
+        min_f = min(f for f in frets if f is not None)
+        voicings.append(
+            GuitarVoicing(
+                chord=chord,
+                frets=frets,
+                position_label=f"{label} (traste {min_f})",
+                midi_notes=_frets_to_midi(frets),
+            )
+        )
+    return voicings
+
+
+def _compute_midi_pitch_profile(
+    samples,
+    *,
+    sample_rate: int = 16000,
+    tuning_semitones: float = 0.0,
+    midi_min: int = 40,
+    midi_max: int = 76,
+):
+    """Compute an octave-preserving MIDI pitch energy vector (E2=40 .. E5=76)."""
+
+    import numpy as np
+
+    n_fft = 8192
+    hop = 2048
+    n_samples = len(samples)
+    if n_samples == 0:
+        return np.zeros(midi_max - midi_min + 1, dtype=np.float64)
+    if n_samples < n_fft:
+        samples = np.pad(samples, (0, n_fft - n_samples))
+        n_samples = len(samples)
+
+    n_frames = max(1, 1 + (n_samples - n_fft) // hop)
+    window = np.hanning(n_fft).astype(np.float32)
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / sample_rate)
+
+    spec_acc = np.zeros(len(freqs), dtype=np.float64)
+    for i in range(n_frames):
+        s = i * hop
+        frame = samples[s : s + n_fft]
+        spec_acc += np.abs(np.fft.rfft(frame * window))
+    spec_mean = spec_acc / n_frames
+
+    profile = np.zeros(midi_max - midi_min + 1, dtype=np.float64)
+    for idx, midi in enumerate(range(midi_min, midi_max + 1)):
+        target_hz = 440.0 * (2.0 ** ((midi + tuning_semitones - 69.0) / 12.0))
+        lo = target_hz * (2.0 ** (-0.35 / 12.0))
+        hi = target_hz * (2.0 ** (0.35 / 12.0))
+        mask = (freqs >= lo) & (freqs <= hi)
+        if np.any(mask):
+            profile[idx] = float(np.max(spec_mean[mask]))
+
+    # Mild harmonic subtraction: real guitar strings produce a 2nd harmonic (+12 st)
+    # and 3rd harmonic (+19 st). Discounting 30% of a strong lower fundamental's
+    # overtone prevents an open chord from looking like a high-fret voicing.
+    cleaned = profile.copy()
+    for idx in range(len(profile)):
+        if idx + 12 < len(profile):
+            cleaned[idx + 12] = max(0.0, cleaned[idx + 12] - 0.35 * profile[idx])
+        if idx + 19 < len(profile):
+            cleaned[idx + 19] = max(0.0, cleaned[idx + 19] - 0.20 * profile[idx])
+
+    norm = float(np.linalg.norm(cleaned))
+    if norm > 1e-9:
+        cleaned /= norm
+    return cleaned
+
+
+def estimate_voicing_for_segment(
+    samples,
+    start_s: float,
+    end_s: float,
+    chord: str,
+    *,
+    sample_rate: int = 16000,
+    tuning_cents: float = 0.0,
+    top_k: int = 3,
+) -> tuple[VoicingMatch, ...]:
+    """Rank fretboard voicings for ``chord`` using the exact octave/pitch register played."""
+
+    import numpy as np
+
+    voicings = generate_voicings_for_chord(chord)
+    if not voicings:
+        return ()
+    s_idx = max(0, int(start_s * sample_rate))
+    e_idx = min(len(samples), int(end_s * sample_rate))
+    if e_idx <= s_idx:
+        return ()
+
+    midi_min, midi_max = 40, 76
+    profile = _compute_midi_pitch_profile(
+        samples[s_idx:e_idx],
+        sample_rate=sample_rate,
+        tuning_semitones=tuning_cents / 100.0,
+        midi_min=midi_min,
+        midi_max=midi_max,
+    )
+    if float(np.linalg.norm(profile)) < 1e-6:
+        return ()
+
+    # Extract top active exact pitch names (e.g. C3, E3, Bb3, C4, E4).
+    thresh = float(np.max(profile)) * 0.28
+    active_midis = [midi_min + i for i, v in enumerate(profile) if v >= thresh]
+    # Keep top 6 strongest exact pitches sorted low->high.
+    top_midis = sorted(
+        sorted(active_midis, key=lambda m: profile[m - midi_min], reverse=True)[:6]
+    )
+    detected_names = tuple(_midi_to_name(m) for m in top_midis)
+    obs_low = min(top_midis) if top_midis else None
+    obs_high = max(top_midis) if top_midis else None
+
+    matches: list[VoicingMatch] = []
+    for voicing in voicings:
+        vec = np.zeros(midi_max - midi_min + 1, dtype=np.float64)
+        for m in voicing.midi_notes:
+            if midi_min <= m <= midi_max:
+                vec[m - midi_min] += 1.0
+        vnorm = float(np.linalg.norm(vec))
+        if vnorm < 1e-9:
+            continue
+        vec /= vnorm
+        cos_sim = float(np.dot(profile, vec))
+        # Reward matching bass note register and top note register!
+        reg_bonus = 0.0
+        if obs_low is not None and voicing.midi_notes:
+            bass_diff = abs(min(voicing.midi_notes) - obs_low)
+            if bass_diff == 0:
+                reg_bonus += 0.14
+            elif bass_diff <= 2:
+                reg_bonus += 0.06
+            elif bass_diff >= 7:
+                reg_bonus -= 0.12
+        if obs_high is not None and voicing.midi_notes:
+            top_diff = abs(max(voicing.midi_notes) - obs_high)
+            if top_diff <= 2:
+                reg_bonus += 0.08
+            elif top_diff >= 7:
+                reg_bonus -= 0.08
+        score = max(0.0, min(1.0, cos_sim + reg_bonus))
+        matches.append(VoicingMatch(voicing=voicing, score=round(score, 3), detected_pitches=detected_names))
+
+    matches.sort(key=lambda item: item.score, reverse=True)
+    return tuple(matches[:top_k])
 
 
 def _decode_to_float32_16k(path: Path, *, max_duration_s: int = 600):
@@ -431,6 +729,34 @@ def analyze_audio_samples(
             "útil solo como referencia orientativa junto a la transcripción u otras fuentes."
         )
 
+    # Estimate fretboard voicings (exact pitch register) for the best segment of each top chord.
+    voicings_map: dict[str, tuple[VoicingMatch, ...]] = {}
+    for ch in top_chords[:8]:
+        best_seg = max(
+            (s for s in merged if s.chord == ch),
+            key=lambda s: (s.end - s.start) * s.confidence,
+            default=None,
+        )
+        if best_seg is not None:
+            ranked_v = estimate_voicing_for_segment(
+                samples,
+                best_seg.start,
+                best_seg.end,
+                ch,
+                sample_rate=sample_rate,
+                tuning_cents=tuning_cents,
+                top_k=2,
+            )
+            if ranked_v:
+                voicings_map[ch] = ranked_v
+                top_v = ranked_v[0]
+                pitches_txt = ",".join(top_v.detected_pitches[:5])
+                notes.append(
+                    f"Voicing sugerido por pitch para {ch}: {top_v.voicing.frets_str} "
+                    f"({top_v.voicing.position_label}, similitud {int(top_v.score * 100)}%, "
+                    f"notas [{pitches_txt}]) · {top_v.voicing.chordpro_define()}"
+                )
+
     return AcousticAnalysis(
         estimated_key=est_key,
         key_confidence=key_conf,
@@ -441,7 +767,65 @@ def analyze_audio_samples(
         voiced_ratio=round(voiced_ratio, 3),
         notes=tuple(notes),
         warning=warning,
+        voicings=voicings_map or None,
     )
+
+
+def estimate_voicings_for_spoken_chords(
+    path: Path,
+    spoken_chords: Sequence[tuple[float, str]],
+    *,
+    window_s: float = 6.0,
+    max_chords: int = 8,
+) -> list[str]:
+    """Estimate fretboard voicings right after each timestamp where a tutor names a chord.
+
+    When a spoken tutorial says e.g. ``"hacemos un Do 7"`` at timestamp ``t``,
+    inspects the exact played MIDI pitch register in ``[t, t + window_s]`` to
+    distinguish open vs barre vs high-fret voicings of that chord.
+    """
+
+    if not spoken_chords:
+        return []
+    try:
+        import numpy  # noqa: F401
+    except ImportError:
+        return []
+    samples, err = _decode_to_float32_16k(Path(path), max_duration_s=900)
+    if err is not None or samples is None or len(samples) == 0:
+        return []
+
+    seen: set[str] = set()
+    notes: list[str] = []
+    for ts, chord in spoken_chords:
+        if chord in seen:
+            continue
+        seen.add(chord)
+        if len(seen) > max_chords:
+            break
+        matches = estimate_voicing_for_segment(
+            samples,
+            max(0.0, ts - 0.5),
+            ts + window_s,
+            chord,
+            sample_rate=16000,
+            top_k=2,
+        )
+        if not matches:
+            continue
+        best = matches[0]
+        if best.score < 0.45:
+            continue
+        alt_txt = ""
+        if len(matches) > 1 and matches[1].score >= 0.45:
+            alt_txt = f" · alt: {matches[1].voicing.frets_str} ({matches[1].voicing.position_label})"
+        pitches_txt = ",".join(best.detected_pitches[:5])
+        notes.append(
+            f"Trastes estimados por pitch para {chord} (tras [{int(ts // 60):02d}:{int(ts % 60):02d}]): "
+            f"{best.voicing.frets_str} ({best.voicing.position_label}, {int(best.score * 100)}%, "
+            f"notas [{pitches_txt}]){alt_txt} · {best.voicing.chordpro_define()}"
+        )
+    return notes
 
 
 def analyze_audio_file(
