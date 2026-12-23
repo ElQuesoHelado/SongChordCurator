@@ -29,8 +29,9 @@ Directorio de trabajo: raíz del repositorio (`SongChordCurator`).
 .venv/bin/songs --help
 .venv/bin/songs doctor
 
-# ingesta genérica desde cualquier formato o combinación de fuentes
+# ingesta genérica individual o en lote desde cualquier formato o combinación de fuentes
 .venv/bin/songs ingest <archivo-o-url> [<otra-fuente> ...] [--ocr-crop bottom] [--build]
+.venv/bin/songs ingest-bulk <carpeta> [--dry-run] [--as-draft] [--follow-links] [--export-tabs] [--build]
 .venv/bin/songs add-source songs/<id> <archivo-o-url>
 
 # revisión de evidencia, búsqueda asistida de tabs y exportación de tablaturas
@@ -48,7 +49,7 @@ Directorio de trabajo: raíz del repositorio (`SongChordCurator`).
 # listar cancionero
 .venv/bin/songs list songs
 
-# tests (59 al último corte, todos verdes)
+# tests (62 al último corte, todos verdes)
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
@@ -76,12 +77,13 @@ Implementado en `src/songcurator/`:
   - `video_in.py`: adaptador YouTube (`yt-dlp` + enlaces de descripción + subtítulos VTT) y video local con OCR de overlay geométrico (`ffmpeg` escalado 2x + inversión automática en fondos oscuros + `--ocr-crop` + deduplicación por bandas PGM + `tesseract --psm 6 tsv`) y **fallback automático a pista de audio + ASR local** cuando no hay overlay visual ni subtítulos VTT.
   - `audio_in.py`: adaptador de audio local y tutoriales hablados (`ffprobe`, extracción de audio desde video con `ffmpeg`, parser VTT, análisis de acordes hablados en español/inglés + cejilla + compás + marcas de sección, ASR local opcional `faster-whisper`/`whisper`/`whisper-cli`).
   - `tab_search.py`: búsqueda web asistida y ranking de candidatos de cifras/tablaturas (`songs search-tabs`), con respeto estricto a `robots.txt` y detección de CAPTCHA sin evasión; requiere aprobación humana.
-  - `reconcile.py` y `pipeline.py`: orquestador `ingest_song` / `add_sources_to_song` / `doctor_status`, copia inmutable en `sources/` con SHA-256, evidencia en `extracted/*.json`, detección de conflictos entre fuentes con creación automática de variantes y revisión explícita en `review`.
+  - `reconcile.py`, `pipeline.py` y `bulk.py`: orquestador `ingest_song` / `ingest_bulk` / `add_sources_to_song` / `doctor_status`, copia inmutable en `sources/` con SHA-256, evidencia en `extracted/*.json`, agrupación inteligente de carpetas (artista vs canción multi-fuente, detección de enlaces en stubs `.md`, `--dry-run`, `--as-draft`, `--export-tabs`), detección de conflictos entre fuentes con creación automática de variantes y revisión explícita en `review`.
 - `tablature.py`: carril de solos/tablatura (`songs tab-export`), parsea tablatura ASCII y pentagramas numéricos de PDFs Guitar Pro y exporta a **alphaTex (`.atex`)** y bloques `{start_of_tab}` para Campfire.
 - `review.py`: generador de propuestas Markdown de solo lectura (`songs review`) para revisar overlays OCR, tutoriales hablados y conflictos multi-fuente sin modificar `sources/` ni `versions/*.yaml`.
+- `docs/bulk-ingest.md`: guía detallada de uso en lote (`songs ingest-bulk`).
 - `skills/`: las 4 skills operativas documentadas (`buscar-tablatura`, `leer-tutorial-hablado`, `revisar-overlay`, `proponer-fusion`).
-- `builder.py`, `report.py`, `cli.py` (`songs ingest|add-source|review|search-tabs|tab-export|doctor|list|parse|check|build`).
-- `tests/test_songcurator.py` + `tests/test_ingest.py` + `tests/test_extensions.py`: 59 tests en verde (incluye OCR real de video sintético con `ffmpeg`+`tesseract`, fallback hablado de video a audio+ASR, tablatura a alphaTex, búsqueda rankeada y revisión de solo lectura).
+- `builder.py`, `report.py`, `cli.py` (`songs ingest|ingest-bulk|add-source|review|search-tabs|tab-export|doctor|list|parse|check|build`).
+- `tests/test_songcurator.py` + `tests/test_ingest.py` + `tests/test_extensions.py` + `tests/test_bulk.py`: 62 tests en verde.
 
 Piloto `songs/odiame/`:
 

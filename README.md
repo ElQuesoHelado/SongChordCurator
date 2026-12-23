@@ -8,7 +8,7 @@ La regla central: **Campfire es la capa de lectura y reproducción; este reposit
 
 Implementado:
 
-- **Ingesta genérica multi-formato** (`songs ingest` / `songs add-source` / `songs doctor`): acepta cualquier canción desde uno o varios orígenes sin formato prioritario — texto plano (`.txt`), Markdown (`.md`), ChordPro (`.cho`, incluida re-importación desde Campfire), `.docx` (detección real de tipografía desde `word/styles.xml`), `.pdf` (cifra de texto, partitura/tablatura Guitar Pro con `pdffonts`/`pdftotext` y OCR con `tesseract` para escaneos), páginas web y Google Docs (con respeto a `robots.txt`), videos de YouTube y locales (OCR de overlay con cajas geométricas de `tesseract tsv` + `ffmpeg` + enlaces de descripción) y audio/tutoriales hablados (subtítulos VTT y ASR local opcional `faster-whisper`/`whisper`).
+- **Ingesta genérica multi-formato y en lote** (`songs ingest` / `songs ingest-bulk` / `songs add-source` / `songs doctor`): acepta cualquier canción individual o una carpeta completa (p. ej. una bóveda de Obsidian o biblioteca de tabs) sin formato prioritario — texto plano (`.txt`), Markdown (`.md`, incluidos *stubs* con enlaces de YouTube/Google Docs), ChordPro (`.cho`, incluida re-importación desde Campfire), `.docx` (detección real de tipografía desde `word/styles.xml`), `.pdf` (cifra de texto, partitura/tablatura Guitar Pro con `pdffonts`/`pdftotext` y OCR con `tesseract` para escaneos), páginas web y Google Docs (con respeto a `robots.txt`), videos de YouTube y locales (OCR de overlay con cajas geométricas de `tesseract tsv` + `ffmpeg` + enlaces de descripción) y audio/tutoriales hablados (subtítulos VTT y ASR local `faster-whisper`/`whisper`/`whisper-cli`).
 - **Reconciliación multi-fuente:** copia originales inmutables en `sources/` con SHA-256, guarda evidencia estructurada en `extracted/<fuente>.json`, compara fuentes entre sí, documenta conflictos en `review`, crea variantes automáticas ante divergencias armónicas limpias y genera el borrador canónico.
 - Modelo canónico: canción → versiones → secciones (grilla de acordes + secciones vocales, instrumentales y de tablatura `{start_of_tab}`) → pistas de letra.
 - Varias **variantes de acorde** por versión (p. ej. Sol vs. Do en una misma línea) y varias **pistas de letra** por versión (pensado para versiones en varios idiomas sobre la misma armonía).
@@ -51,6 +51,7 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```bash
 songs doctor                                                          # verifica herramientas locales opcionales
 songs ingest <archivo-o-url> [<otra-fuente> ...] [--ocr-crop bottom] [--build]
+songs ingest-bulk <carpeta> [--dry-run] [--as-draft] [--follow-links] [--export-tabs] [--build]
 songs add-source songs/<id> <archivo-o-url>                           # suma una fuente inmutable sin sobrescribir versiones
 songs review songs/<id> [--out propuesta.md]                          # propuesta de revisión/fusión (solo lectura)
 songs search-tabs "<título>" [--artist "<artista>"] [--kind tab]      # busca y rankea candidatos respetando robots.txt
@@ -59,6 +60,23 @@ songs list songs                                                      # lista ca
 songs check songs/<id>                                                # valida sin escribir archivos
 songs build songs/<id>                                                # valida y escribe exports/*.cho + report.md
 songs parse <fuente.txt> --font Arial                                 # borrador del parser de cifras de texto
+```
+
+### Ingesta en lote (`songs ingest-bulk`)
+
+Para importar carpetas enteras con formatos mezclados (subcarpetas de canción, subcarpetas de artista, PDFs de tabs y apuntes `.md` con enlaces de YouTube), consultá la guía completa en [`docs/bulk-ingest.md`](docs/bulk-ingest.md).
+
+Resumen rápido:
+
+```bash
+# 1. Previsualizar qué canciones, enlaces y notas no musicales se detectan (sin tocar nada)
+songs ingest-bulk "/ruta/a/tu/carpeta" --dry-run
+
+# 2. Importar apuntes locales como borradores revisables y exportar tabs a alphaTex
+songs ingest-bulk "/ruta/a/tu/carpeta" --as-draft --tag apuntes --export-tabs --build --report bulk-report.md
+
+# 3. Opcional: seguir también links de YouTube/web de un subconjunto
+songs ingest-bulk "/ruta/a/tu/carpeta" --only "Artista/*" --follow-links --as-draft --force
 ```
 
 `build` falla con código de salida 1 si hay errores y **no escribe nada** en ese caso. Las exportaciones obsoletas (`<song>--*.cho`) se eliminan al reconstruir. Un build válido para publicar debe mostrar `0 error(es), 0 advertencia(s)` en `songs check` y en el reporte.
@@ -94,10 +112,12 @@ src/songcurator/
   review.py                    # propuestas de revisión/fusión en Markdown (solo lectura)
   builder.py                   # check / build / limpieza de exportaciones
   report.py                    # reporte de curación
-  cli.py                       # interfaz de línea de comandos (`ingest`, `add-source`, `review`, `search-tabs`, `tab-export`, `doctor`, `check`, `build`, `parse`, `list`)
-  ingest/                      # pipeline genérico multi-formato (contract, layout_detect, chords_text, chordpro_in, docx_in, pdf_in, web_in, video_in, audio_in, tab_search, reconcile, pipeline)
+  cli.py                       # interfaz de línea de comandos (`ingest`, `ingest-bulk`, `add-source`, `review`, `search-tabs`, `tab-export`, `doctor`, `check`, `build`, `parse`, `list`)
+  ingest/                      # pipeline genérico multi-formato (contract, layout_detect, chords_text, chordpro_in, docx_in, pdf_in, web_in, video_in, audio_in, tab_search, reconcile, pipeline, bulk)
+docs/
+  bulk-ingest.md               # guía detallada de uso en lote (`songs ingest-bulk`)
 skills/                        # skills operativas (buscar-tablatura, leer-tutorial-hablado, revisar-overlay, proponer-fusion)
-tests/                         # suite unittest (59 tests)
+tests/                         # suite unittest (62 tests)
 AGENTS.md                      # contexto operativo y decisiones para agentes
 ```
 

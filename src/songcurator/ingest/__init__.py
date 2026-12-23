@@ -1,5 +1,13 @@
 """Generic multi-format song ingestion package for Songcurator."""
 
+from .bulk import (
+    BulkReport,
+    BulkSongOutcome,
+    BulkSongPlan,
+    discover_bulk_plans,
+    ingest_bulk,
+    render_bulk_report,
+)
 from .contract import (
     ExtractedDocument,
     ExtractionResult,
@@ -22,6 +30,9 @@ from .pipeline import (
 from .reconcile import ReconciledDraft, reconcile_extractions
 
 __all__ = [
+    "BulkReport",
+    "BulkSongOutcome",
+    "BulkSongPlan",
     "ExtractedDocument",
     "ExtractionResult",
     "IngestError",
@@ -35,8 +46,11 @@ __all__ = [
     "SourceMeta",
     "add_sources_to_song",
     "classify_input",
+    "discover_bulk_plans",
     "doctor_status",
+    "ingest_bulk",
     "ingest_song",
     "reconcile_extractions",
+    "render_bulk_report",
     "slugify",
 ]

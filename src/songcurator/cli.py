@@ -12,7 +12,9 @@ from .ingest import (
     IngestOptions,
     add_sources_to_song,
     doctor_status,
+    ingest_bulk,
     ingest_song,
+    render_bulk_report,
 )
 from .ingest.tab_search import render_search_markdown, search_tabs
 from .metrics import LayoutError, get_layout
@@ -186,6 +188,47 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
     return 1 if errors else 0
 
 
+def _cmd_ingest_bulk(args: argparse.Namespace) -> int:
+    options = IngestOptions(
+        language=args.language,
+        layout=args.layout,
+        video_ocr=not args.no_ocr,
+        ocr_interval=args.ocr_interval,
+        ocr_crop=args.ocr_crop,
+    )
+    try:
+        report = ingest_bulk(
+            Path(args.source_dir),
+            Path(args.out),
+            group_mode=args.group,
+            only=args.only,
+            exclude=args.exclude,
+            follow_links=args.follow_links,
+            max_links_per_song=args.max_links,
+            skip_existing=not args.force,
+            force=args.force,
+            dry_run=args.dry_run,
+            build=args.build,
+            as_draft=args.as_draft,
+            tag=args.tag,
+            export_tabs=args.export_tabs,
+            options=options,
+        )
+    except IngestError as exc:
+        print(f"[error] {exc}", file=sys.stderr)
+        return 2
+
+    md = render_bulk_report(report)
+    if args.report:
+        report_path = Path(args.report)
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(md, encoding="utf-8")
+        print(f"Reporte de lote guardado en {report_path}.")
+    print(md)
+    failed = [o for o in report.outcomes if o.status == "failed"]
+    return 1 if failed else 0
+
+
 def _cmd_add_source(args: argparse.Namespace) -> int:
     options = IngestOptions(
         language=args.language,
@@ -333,6 +376,56 @@ def build_parser() -> argparse.ArgumentParser:
     ingest_parser.add_argument("--build", action="store_true", help="ejecutar build automáticamente si no hay errores")
     ingest_parser.add_argument("--force", action="store_true", help="reemplazar directorio existente con el mismo id")
     ingest_parser.set_defaults(func=_cmd_ingest)
+
+    bulk_parser = subparsers.add_parser(
+        "ingest-bulk",
+        help="ingesta en lote una carpeta completa con archivos y subcarpetas heterogéneas",
+    )
+    bulk_parser.add_argument("source_dir", help="directorio origen (p. ej. bóveda de Obsidian o carpeta de tabs)")
+    bulk_parser.add_argument("--out", default="songs", help="directorio destino de canciones (por defecto: songs)")
+    bulk_parser.add_argument(
+        "--group",
+        choices=["auto", "folder", "file"],
+        default="auto",
+        help="cómo agrupar subcarpetas: auto (default: detecta artista vs canción), folder o file",
+    )
+    bulk_parser.add_argument("--only", action="append", help="patrón glob a incluir (repetible, p. ej. --only 'RHCP/*')")
+    bulk_parser.add_argument("--exclude", action="append", help="patrón glob a excluir (repetible)")
+    bulk_parser.add_argument(
+        "--follow-links",
+        action="store_true",
+        help="descargar/procesar automáticamente enlaces YouTube/web encontrados dentro de notas .md/.txt",
+    )
+    bulk_parser.add_argument(
+        "--max-links",
+        type=int,
+        default=3,
+        help="máximo de enlaces a descargar por canción cuando se usa --follow-links (por defecto: 3)",
+    )
+    bulk_parser.add_argument("--dry-run", action="store_true", help="solo mostrar el plan detectado sin escribir ni descargar")
+    bulk_parser.add_argument("--build", action="store_true", help="generar exports/*.cho y report.md para cada canción válida")
+    bulk_parser.add_argument(
+        "--as-draft",
+        action="store_true",
+        help="marcar todo el lote como borrador de apuntes personales (alignment: advisory + pendiente de revisión desde cero)",
+    )
+    bulk_parser.add_argument("--tag", help="etiqueta a añadir a cada canción importada (p. ej. apuntes)")
+    bulk_parser.add_argument(
+        "--export-tabs",
+        action="store_true",
+        help="exportar también archivos alphaTex (.atex) para fuentes con tablatura",
+    )
+    bulk_parser.add_argument("--language", default="es", help="idioma principal (por defecto: es)")
+    bulk_parser.add_argument("--layout", help="forzar layout tipográfico ('Arial' o 'monospace')")
+    bulk_parser.add_argument("--no-ocr", action="store_true", help="omitir OCR de overlay en videos")
+    bulk_parser.add_argument("--ocr-interval", type=float, default=2.0, help="intervalo OCR en segundos")
+    bulk_parser.add_argument(
+        "--ocr-crop",
+        help="región de recorte OCR en video ('bottom', 'top', 'left', 'right', 'full' o 'w:h:x:y')",
+    )
+    bulk_parser.add_argument("--force", action="store_true", help="re-importar canciones cuyo directorio ya exista")
+    bulk_parser.add_argument("--report", help="guardar el reporte Markdown del lote en un archivo")
+    bulk_parser.set_defaults(func=_cmd_ingest_bulk)
 
     add_parser = subparsers.add_parser(
         "add-source",
