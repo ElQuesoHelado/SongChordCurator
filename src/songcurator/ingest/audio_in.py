@@ -47,7 +47,7 @@ _SPOKEN_SPANISH_ROOTS = {
 _SPOKEN_ES_CHORD_RE = re.compile(
     r"\b(do|re|mi|fa|sol|la|si)\s*"
     r"(sostenido|bemol)?"
-    r"\s*(mayor\s*s[eé]ptima|mayor\s*7|maj\s*7|mayor|menor\s*s[eé]ptima|menor\s*7|menor|s[eé]ptima|siete|7|disminuido|aumentado|sus\s*[24]|add\s*9|novena)"
+    r"\s*(mayor\s*s[eé]ptima|mayor\s*7|maj\s*7|mayor|menor\s*s[eé]ptima|menor\s*7|menor|s[eé]ptima|siete|7|quinta|5|disminuido|aumentado|sus\s*[24]|add\s*9|novena)"
     r"(?:\s+(?:con\s+bajo\s+en|sobre)\s+(do|re|mi|fa|sol|la|si)\s*(sostenido|bemol)?)?\b",
     re.IGNORECASE,
 )
@@ -65,10 +65,11 @@ _SPOKEN_ES_BARE_LIST_RE = re.compile(
     re.IGNORECASE,
 )
 _SPOKEN_EN_CHORD_RE = re.compile(
-    r"\b([A-G])\s*(sharp|flat)?\s*(minor\s*seven(?:th)?|minor\s*7|minor|major\s*seven(?:th)?|major\s*7|major|seven(?:th)?|diminished|augmented|sus\s*[24]|add\s*9)"
+    r"\b([A-G])\s*(sharp|flat)?\s*(minor\s*seven(?:th)?|minor\s*7|minor|major\s*seven(?:th)?|major\s*7|major|seven(?:th)?|power\s*chord|five|5|diminished|augmented|sus\s*[24]|add\s*9)"
     r"(?:\s+(?:over|slash)\s+([A-G])\s*(sharp|flat)?)?\b",
     re.IGNORECASE,
 )
+_STRING_CONTEXT_RE = re.compile(r"\b(?:cuerda|sexta|cuarta|tercera|segunda|primera)\b", re.IGNORECASE)
 _VOICING_CUE_RE = re.compile(
     r"\b(?:dedo\s+\d|traste\s+\d|(?:primera|segunda|tercera|cuarta|quinta|sexta|\d+[aª]?)\s+cuerda|fret\s+\d|string\s+\d)\b",
     re.IGNORECASE,
@@ -183,6 +184,8 @@ def _spoken_es_match_to_chord(match: re.Match[str]) -> str | None:
         suffix = ""
     elif qual_word in {"séptima", "septima", "siete", "7"}:
         suffix = "7"
+    elif qual_word in {"quinta", "5"}:
+        suffix = "5"
     elif qual_word == "disminuido":
         suffix = "dim"
     elif qual_word == "aumentado":
@@ -220,6 +223,8 @@ def _spoken_en_match_to_chord(match: re.Match[str]) -> str | None:
         suffix = ""
     elif qual_word.startswith("seven"):
         suffix = "7"
+    elif qual_word in {"power chord", "five", "5"}:
+        suffix = "5"
     elif qual_word == "diminished":
         suffix = "dim"
     elif qual_word == "augmented":
@@ -296,6 +301,13 @@ def parse_tutorial_transcript(segments: list[TranscriptSegment]) -> TutorialAnal
         found_in_seg: list[tuple[int, str]] = []
         matched_spans: list[tuple[int, int]] = []
         for match in _SPOKEN_ES_CHORD_RE.finditer(seg.text):
+            # Guard against "la quinta" referring to the 5th guitar string ("la sexta, la quinta o la cuarta").
+            if (
+                match.group(1).lower() == "la"
+                and match.group(3).lower() == "quinta"
+                and _STRING_CONTEXT_RE.search(seg.text)
+            ):
+                continue
             chord = _spoken_es_match_to_chord(match)
             if chord:
                 found_in_seg.append((match.start(), chord))

@@ -296,12 +296,12 @@ class ReviewAndSkillsTests(unittest.TestCase):
 
     def test_spoken_slash_voicing_and_acoustic_corroboration(self) -> None:
         segs = [
-            TranscriptSegment(0.0, 4.0, "Ponemos el acorde de Sol con bajo en Fa sostenido"),
+            TranscriptSegment(0.0, 4.0, "Ponemos si quinta y el acorde de Sol con bajo en Fa sostenido"),
             TranscriptSegment(5.0, 9.0, "Dedo 1 en la segunda cuerda traste 1 para La menor"),
             TranscriptSegment(10.0, 14.0, "Y luego pasamos a Do mayor séptima"),
         ]
         tut = parse_tutorial_transcript(segs)
-        self.assertEqual([c for _, c in tut.chords], ["G/F#", "Am", "Cmaj7"])
+        self.assertEqual([c for _, c in tut.chords], ["B5", "G/F#", "Am", "Cmaj7"])
         self.assertEqual(len(tut.voicing_cues), 1)
 
         fake_acoustic = AcousticAnalysis(

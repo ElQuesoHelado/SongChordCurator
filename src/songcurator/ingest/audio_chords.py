@@ -122,7 +122,7 @@ def _parse_chord_root_quality(chord: str) -> tuple[int, str] | None:
     import re
 
     head = chord.split("/")[0].strip()
-    m = re.match(r"^([A-G][#b]?)(m7|maj7|m|7)?$", head)
+    m = re.match(r"^([A-G][#b]?)(m7|maj7|m|7|5)?$", head)
     if not m:
         return None
     pc = _NOTE_TO_PC.get(m.group(1))
@@ -168,6 +168,10 @@ _MOVABLE_SHAPES: dict[str, tuple[tuple[int, str, tuple[int | None, ...]], ...]] 
         (2, "posición aguda forma D7", (None, None, 0, 2, 1, 2)),
         (0, "posición forma C7", (None, 3, 2, 3, 1, None)),
     ),
+    "5": (
+        (9, "power chord cuerda 5", (None, 0, 2, 2, None, None)),
+        (4, "power chord cuerda 6", (0, 2, 2, None, None, None)),
+    ),
 }
 
 
@@ -178,7 +182,14 @@ def generate_voicings_for_chord(chord: str) -> list[GuitarVoicing]:
     if parsed is None:
         return []
     root_pc, qual = parsed
-    base_qual = "7" if qual == "7" else ("m" if qual.startswith("m") and qual != "maj7" else "")
+    if qual == "5":
+        base_qual = "5"
+    elif qual == "7":
+        base_qual = "7"
+    elif qual.startswith("m") and qual != "maj7":
+        base_qual = "m"
+    else:
+        base_qual = ""
 
     voicings: list[GuitarVoicing] = []
     seen_frets: set[tuple[int | None, ...]] = set()
@@ -192,6 +203,18 @@ def generate_voicings_for_chord(chord: str) -> list[GuitarVoicing]:
                 frets=open_shape,
                 position_label="posición abierta",
                 midi_notes=_frets_to_midi(open_shape),
+            )
+        )
+    # Include the standard rock open G voicing (320033) alongside folk G (320003).
+    if (root_pc, base_qual) == (7, ""):
+        rock_g = (3, 2, 0, 0, 3, 3)
+        seen_frets.add(rock_g)
+        voicings.append(
+            GuitarVoicing(
+                chord=chord,
+                frets=rock_g,
+                position_label="posición abierta (rock)",
+                midi_notes=_frets_to_midi(rock_g),
             )
         )
 
@@ -348,6 +371,9 @@ def estimate_voicing_for_segment(
                 reg_bonus += 0.08
             elif top_diff >= 7:
                 reg_bonus -= 0.08
+        # Mild low-fret playability tie-breaker so high-fret duplicates only beat
+        # open/low voicings when the higher pitch register is genuinely dominant.
+        reg_bonus -= 0.012 * (voicing.base_fret - 1)
         score = max(0.0, min(1.0, cos_sim + reg_bonus))
         matches.append(VoicingMatch(voicing=voicing, score=round(score, 3), detected_pitches=detected_names))
 
