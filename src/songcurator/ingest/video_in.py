@@ -18,7 +18,7 @@ import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..sheet import ChordPlacement, is_chord, normalize_latin_chord
+from ..sheet import ChordPlacement, is_chord, normalize_latin_chord, parse_section_header
 from .audio_chords import AcousticAnalysis, analyze_audio_file, estimate_voicings_for_spoken_chords
 from .audio_in import (
     TutorialAnalysis,
@@ -216,6 +216,68 @@ def _pair_ocr_chord_and_lyric_line(
     return LineDraft(text=text, chords=tuple(placements), timestamp=round(timestamp, 2))
 
 
+_WATERMARK_RE = re.compile(
+    r"\b(?:created\s+with|guitar\s*pro|subscribe|patreon|youtube|tempo|bpm|tuning|standard\s+tuning|let\s+ring|palm\s+mute)\b",
+    re.IGNORECASE,
+)
+_TAB_TECH_TOKENS = {"h", "p", "b", "r", "s", "x", "sl", "pm", "nh", "ah", "tr", "vib", "full", "pre", "bend"}
+_VOWELS = set("aeiouáéíóúüàèìòùäëïöüAEIOUÁÉÍÓÚÜÀÈÌÒÙÄËÏÖÜ")
+
+
+def _is_plausible_lyric_line(words: list[OcrWord]) -> bool:
+    """Distinguish genuine sung lyrics from beat counts, TAB fret numbers, pick strokes, staff noise, and headings."""
+
+    if not words:
+        return False
+    text = " ".join(w.text for w in words).strip()
+    if len(text) < 6:
+        return False
+    if parse_section_header(text) is not None:
+        return False
+    if _WATERMARK_RE.search(text):
+        return False
+
+    non_space = [ch for ch in text if not ch.isspace()]
+    if not non_space:
+        return False
+    alpha_chars = sum(1 for ch in non_space if ch.isalpha())
+    digit_chars = sum(1 for ch in non_space if ch.isdigit())
+    if alpha_chars < 6:
+        return False
+    if (alpha_chars / len(non_space)) < 0.72:
+        return False
+    if (digit_chars / len(non_space)) > 0.15:
+        return False
+
+    # Extract alphabetic word cores and reject TAB markers ("H", "P", "sl"),
+    # pick-stroke symbols ("v n v n", "mynm") or OCR repeats ("IIIIIII").
+    real_words: list[str] = []
+    single_letter_tokens = 0
+    for word in words:
+        core = re.sub(r"[^A-Za-zÁÉÍÓÚÜÑáéíóúüñ']", "", word.text)
+        if len(core) == 1:
+            single_letter_tokens += 1
+            continue
+        if len(core) < 2:
+            continue
+        low = core.lower()
+        if low in _TAB_TECH_TOKENS:
+            continue
+        if len(set(low)) == 1 and len(low) >= 3:
+            continue
+        if any(ch in _VOWELS for ch in core):
+            real_words.append(core)
+
+    # Reject pick-stroke / notation rows dominated by single-letter tokens (e.g. "v n v n n v").
+    if len(words) >= 3 and (single_letter_tokens / len(words)) > 0.45:
+        return False
+    if len(real_words) >= 2 and any(len(w) >= 3 for w in real_words):
+        return True
+    if len(real_words) == 1 and len(real_words[0]) >= 6 and len(words) <= 2:
+        return True
+    return False
+
+
 def analyze_ocr_tsv(tsv_text: str, timestamp: float) -> FrameObservation:
     """Turn a single frame's TSV OCR output into chords and/or paired chord-lyric lines."""
 
@@ -229,15 +291,14 @@ def analyze_ocr_tsv(tsv_text: str, timestamp: float) -> FrameObservation:
     while idx < len(groups):
         chord_group = _is_visual_chord_line(groups[idx])
         if chord_group is not None:
-            # Check if the line right underneath is a lyric line within reasonable vertical gap.
+            # Pair with the line directly underneath ONLY if it is genuinely plausible lyrics
+            # (never beat counts like "1 2 3 4", TAB frets like "11 13 15 H P", or staff noise).
             if idx + 1 < len(groups) and _is_visual_chord_line(groups[idx + 1]) is None:
                 next_group = groups[idx + 1]
-                # Require at least 2 words or >= 6 chars to avoid pairing with watermark/UI buttons.
-                next_text = " ".join(w.text for w in next_group)
                 c_bottom = max(w.top + w.height for _, w in chord_group)
                 l_top = min(w.top for w in next_group)
                 avg_h = max(10.0, sum(w.height for w in next_group) / len(next_group))
-                if (len(next_group) >= 2 or len(next_text) >= 6) and 0 <= (l_top - c_bottom) <= avg_h * 3.0:
+                if _is_plausible_lyric_line(next_group) and 0 <= (l_top - c_bottom) <= avg_h * 3.0:
                     paired_lines.append(_pair_ocr_chord_and_lyric_line(chord_group, next_group, timestamp))
                     idx += 2
                     continue
@@ -681,7 +742,8 @@ def download_and_ingest_youtube(
         )
         notes.append(f"Capítulos del video: {chapter_str}")
 
-    # 2. Download video (capped at 720p for crisp yet lightweight OCR) + any available subtitles.
+    # 2. Download video (capped at 720p for crisp yet lightweight OCR) first so a
+    # subtitle HTTP 429 rate-limit never aborts the video download.
     out_template = str(sources_dir / f"{base_id}.%(ext)s")
     dl_cmd = [
         "yt-dlp",
@@ -691,12 +753,6 @@ def download_and_ingest_youtube(
         "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]/best",
         "--merge-output-format",
         "mp4",
-        "--write-subs",
-        "--write-auto-subs",
-        "--sub-langs",
-        f"{language},es,en",
-        "--sub-format",
-        "vtt",
         "-o",
         out_template,
         url,
@@ -714,6 +770,29 @@ def download_and_ingest_youtube(
         issues.append(
             IngestIssue("warning", "youtube-download-failed", f"no se pudo descargar el video: {exc}", base_id)
         )
+
+    # 2b. Best-effort subtitles fetch (never fails the ingest on 429/missing captions).
+    if video_file is not None:
+        sub_langs = language if language.startswith("en") else f"{language},en"
+        sub_cmd = [
+            "yt-dlp",
+            "--no-playlist",
+            "--no-warnings",
+            "--skip-download",
+            "--write-subs",
+            "--write-auto-subs",
+            "--sub-langs",
+            sub_langs,
+            "--sub-format",
+            "vtt",
+            "-o",
+            out_template,
+            url,
+        ]
+        try:
+            run_tool(sub_cmd, timeout=60, check=False)
+        except IngestError:
+            pass
 
     # 3. Parse VTT subtitles if yt-dlp retrieved any (great for spoken tutorials!).
     vtt_files = sorted(sources_dir.glob(f"{base_id}*.vtt"))

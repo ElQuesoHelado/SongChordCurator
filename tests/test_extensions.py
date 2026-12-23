@@ -26,7 +26,7 @@ from songcurator.ingest.tab_search import (
     score_candidate,
     search_tabs,
 )
-from songcurator.ingest.video_in import _is_dark_frame, _parse_crop_spec
+from songcurator.ingest.video_in import _is_dark_frame, _parse_crop_spec, analyze_ocr_tsv
 from songcurator.review import clean_reference_query, generate_review_proposal
 from songcurator.tablature import (
     parse_ascii_tab,
@@ -187,6 +187,31 @@ class ReviewAndSkillsTests(unittest.TestCase):
         self.assertIsNone(_parse_crop_spec("full"))
         self.assertTrue(_is_dark_frame(bytes([10] * 100)))
         self.assertFalse(_is_dark_frame(bytes([240] * 100)))
+
+    def test_video_ocr_rejects_beat_counts_tab_frets_and_section_headers_as_lyrics(self) -> None:
+        header = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+        cases = [
+            # Beat count under chords (Play The Part style)
+            ["1", "2", "3", "4", "1", "2", "3", "4"],
+            # TAB frets + hammer-on / pull-off (Bother / Innuendo style)
+            ["21", "H", "H", "P", "P", "2", "H", "P", "P"],
+            ["11", "13", "&", "15", "16", "17"],
+            # Staff OCR noise
+            ["I=====I", "\\_", "/", "=", "="],
+            # Section heading
+            ["PRE-CHORUS"],
+            # Watermark
+            ["Created", "with", "Guitar", "Pro"],
+            # Guitar Pro pick strokes (up/down arrows read as v / n / mynm)
+            ["v", "n", "v", "n", "nynm", "v", "n", "v"],
+        ]
+        for tokens in cases:
+            rows = ["5\t1\t1\t1\t1\t1\t100\t100\t40\t24\t95\tD", "5\t1\t1\t1\t1\t2\t200\t100\t45\t24\t94\tG6"]
+            for i, tok in enumerate(tokens, start=1):
+                rows.append(f"5\t1\t1\t1\t2\t{i}\t{80 + i * 30}\t140\t25\t24\t90\t{tok}")
+            obs = analyze_ocr_tsv(header + "\n".join(rows), timestamp=14.0)
+            self.assertEqual(obs.paired_lines, (), f"No debió emparejar como letra: {tokens}")
+            self.assertEqual(obs.chords, ("D", "G6"), f"Debió conservar los acordes limpios para: {tokens}")
 
     def test_four_curation_skills_exist(self) -> None:
         for name in ("curar-lote", "buscar-tablatura", "leer-tutorial-hablado", "revisar-overlay", "proponer-fusion"):
