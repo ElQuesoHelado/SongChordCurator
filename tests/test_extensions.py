@@ -8,7 +8,12 @@ from unittest import mock
 
 from songcurator.cli import main
 from songcurator.ingest import IngestOptions, ingest_song
-from songcurator.ingest.audio_in import TranscriptSegment, parse_tutorial_transcript
+from songcurator.ingest.audio_chords import AcousticAnalysis, AcousticChordSegment, analyze_audio_samples
+from songcurator.ingest.audio_in import (
+    TranscriptSegment,
+    corroborate_spoken_and_acoustic,
+    parse_tutorial_transcript,
+)
 from songcurator.ingest.tab_search import (
     build_search_queries,
     render_search_markdown,
@@ -16,7 +21,7 @@ from songcurator.ingest.tab_search import (
     search_tabs,
 )
 from songcurator.ingest.video_in import _is_dark_frame, _parse_crop_spec
-from songcurator.review import generate_review_proposal
+from songcurator.review import clean_reference_query, generate_review_proposal
 from songcurator.tablature import (
     parse_ascii_tab,
     parse_pdf_tab_text,
@@ -215,7 +220,66 @@ class ReviewAndSkillsTests(unittest.TestCase):
             self.assertIn("{time: 3/4}", cho)
             self.assertIn("[Em] [B7] [E7] [Am] [D7] [G] [F#m] [C]", cho)
             proposal = generate_review_proposal(summary.song_dir)
-            self.assertIn("Evidencia de tutorial hablado", proposal)
+            self.assertIn("Evidencia hablada y análisis acústico", proposal)
+
+    def test_acoustic_chord_estimator_identifies_guitar_chords_and_rejects_noise(self) -> None:
+        import numpy as np
+
+        sr = 16000
+
+        def synth_chord(freqs_hz: list[float], dur_s: float = 2.0) -> np.ndarray:
+            t = np.linspace(0.0, dur_s, int(sr * dur_s), endpoint=False, dtype=np.float32)
+            sig = np.zeros_like(t)
+            for f in freqs_hz:
+                # Guitar-like additive harmonics (fundamental + 2nd + 3rd)
+                sig += 0.50 * np.sin(2.0 * np.pi * f * t)
+                sig += 0.25 * np.sin(2.0 * np.pi * 2.0 * f * t)
+                sig += 0.12 * np.sin(2.0 * np.pi * 3.0 * f * t)
+            return sig / (np.max(np.abs(sig)) + 1e-6) * 0.5
+
+        # Em (E2, B2, E3, G3, B3), Am (A2, E3, A3, C4, E4), G (G2, B2, D3, G3, D4), Em
+        em = synth_chord([82.41, 123.47, 164.81, 196.00, 246.94], 2.2)
+        am = synth_chord([110.00, 164.81, 220.00, 261.63, 329.63], 2.2)
+        g_maj = synth_chord([98.00, 123.47, 146.83, 196.00, 293.66], 2.2)
+        audio = np.concatenate([em, am, g_maj, em])
+
+        res = analyze_audio_samples(audio, sample_rate=sr)
+        detected = [seg.chord for seg in res.segments]
+        self.assertEqual(detected, ["Em", "Am", "G", "Em"])
+        self.assertGreater(res.mean_confidence, 0.70)
+        self.assertIn(res.estimated_key, {"Em", "G"})
+
+        # Pure white noise must be gated out cleanly with a warning.
+        rng = np.random.default_rng(42)
+        noise = rng.normal(0.0, 0.1, size=sr * 3).astype(np.float32)
+        noise_res = analyze_audio_samples(noise, sample_rate=sr)
+        self.assertEqual(noise_res.segments, ())
+        self.assertIsNotNone(noise_res.warning)
+
+    def test_spoken_slash_voicing_and_acoustic_corroboration(self) -> None:
+        segs = [
+            TranscriptSegment(0.0, 4.0, "Ponemos el acorde de Sol con bajo en Fa sostenido"),
+            TranscriptSegment(5.0, 9.0, "Dedo 1 en la segunda cuerda traste 1 para La menor"),
+            TranscriptSegment(10.0, 14.0, "Y luego pasamos a Do mayor séptima"),
+        ]
+        tut = parse_tutorial_transcript(segs)
+        self.assertEqual([c for _, c in tut.chords], ["G/F#", "Am", "Cmaj7"])
+        self.assertEqual(len(tut.voicing_cues), 1)
+
+        fake_acoustic = AcousticAnalysis(
+            estimated_key="Em",
+            key_confidence=0.8,
+            tuning_offset_cents=0.0,
+            segments=(AcousticChordSegment(0.0, 3.0, "G", 0.85), AcousticChordSegment(3.0, 6.0, "Am", 0.82)),
+            top_chords=("G", "Am", "Em"),
+            mean_confidence=0.83,
+            voiced_ratio=0.9,
+            notes=("Tonalidad estimada por audio: Em (confianza 80%).",),
+        )
+        notes = corroborate_spoken_and_acoustic(tut, fake_acoustic)
+        self.assertTrue(any("Acordes corroborados (voz + audio): G/F#, Am." in n for n in notes))
+        self.assertTrue(any("Solo nombrados" in n or "solo nombrados" in n for n in notes))
+        self.assertEqual(clean_reference_query("Ódiame - Julio Jaramillo tutorial guitarra 🎶"), "Ódiame Julio Jaramillo")
 
 
 if __name__ == "__main__":

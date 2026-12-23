@@ -8,7 +8,7 @@ La regla central: **Campfire es la capa de lectura y reproducción; este reposit
 
 Implementado:
 
-- **Ingesta genérica multi-formato y en lote** (`songs ingest` / `songs ingest-bulk` / `songs add-source` / `songs doctor`): acepta cualquier canción individual o una carpeta completa (p. ej. una bóveda de Obsidian o biblioteca de tabs) sin formato prioritario — texto plano (`.txt`), Markdown (`.md`, incluidos *stubs* con enlaces de YouTube/Google Docs), ChordPro (`.cho`, incluida re-importación desde Campfire), `.docx` (detección real de tipografía desde `word/styles.xml`), `.pdf` (cifra de texto, partitura/tablatura Guitar Pro con `pdffonts`/`pdftotext` y OCR con `tesseract` para escaneos), páginas web y Google Docs (con respeto a `robots.txt`), videos de YouTube y locales (OCR de overlay con cajas geométricas de `tesseract tsv` + `ffmpeg` + enlaces de descripción) y audio/tutoriales hablados (subtítulos VTT y ASR local `faster-whisper`/`whisper`/`whisper-cli`).
+- **Ingesta genérica multi-formato y en lote** (`songs ingest` / `songs ingest-bulk` / `songs add-source` / `songs doctor`): acepta cualquier canción individual o una carpeta completa (p. ej. una bóveda de Obsidian o biblioteca de tabs) sin formato prioritario — texto plano (`.txt`), Markdown (`.md`, incluidos *stubs* con enlaces de YouTube/Google Docs), ChordPro (`.cho`, incluida re-importación desde Campfire), `.docx` (detección real de tipografía desde `word/styles.xml`), `.pdf` (cifra de texto, partitura/tablatura Guitar Pro con `pdffonts`/`pdftotext` y OCR con `tesseract` para escaneos), páginas web y Google Docs (con respeto a `robots.txt`), videos de YouTube y locales (OCR de overlay con cajas geométricas de `tesseract tsv` + `ffmpeg` + enlaces de descripción) y audio/tutoriales hablados (subtítulos VTT, ASR local `faster-whisper`/`whisper`/`whisper-cli`, análisis acústico de cromagrama/acordes/tonalidad con corroboración voz+audio y sugerencia de referencias externas vía `songs review --find-refs`).
 - **Reconciliación multi-fuente:** copia originales inmutables en `sources/` con SHA-256, guarda evidencia estructurada en `extracted/<fuente>.json`, compara fuentes entre sí, documenta conflictos en `review`, crea variantes automáticas ante divergencias armónicas limpias y genera el borrador canónico.
 - Modelo canónico: canción → versiones → secciones (grilla de acordes + secciones vocales, instrumentales y de tablatura `{start_of_tab}`) → pistas de letra.
 - Varias **variantes de acorde** por versión (p. ej. Sol vs. Do en una misma línea) y varias **pistas de letra** por versión (pensado para versiones en varios idiomas sobre la misma armonía).
@@ -53,7 +53,7 @@ songs doctor                                                          # verifica
 songs ingest <archivo-o-url> [<otra-fuente> ...] [--ocr-crop bottom] [--build]
 songs ingest-bulk <carpeta> [--dry-run] [--as-draft] [--follow-links] [--export-tabs] [--build]
 songs add-source songs/<id> <archivo-o-url>                           # suma una fuente inmutable sin sobrescribir versiones
-songs review songs/<id> [--out propuesta.md]                          # propuesta de revisión/fusión (solo lectura)
+songs review songs/<id> [--find-refs] [--out propuesta.md]            # propuesta de revisión/fusión + referencias externas (solo lectura)
 songs search-tabs "<título>" [--artist "<artista>"] [--kind tab]      # busca y rankea candidatos respetando robots.txt
 songs tab-export <archivo.pdf|txt|md> --format alphatex|chordpro      # convierte tablatura a alphaTex o ChordPro
 songs list songs                                                      # lista canciones, versiones y exportaciones
@@ -113,11 +113,11 @@ src/songcurator/
   builder.py                   # check / build / limpieza de exportaciones
   report.py                    # reporte de curación
   cli.py                       # interfaz de línea de comandos (`ingest`, `ingest-bulk`, `add-source`, `review`, `search-tabs`, `tab-export`, `doctor`, `check`, `build`, `parse`, `list`)
-  ingest/                      # pipeline genérico multi-formato (contract, layout_detect, chords_text, chordpro_in, docx_in, pdf_in, web_in, video_in, audio_in, tab_search, reconcile, pipeline, bulk)
+  ingest/                      # pipeline genérico multi-formato (contract, layout_detect, chords_text, chordpro_in, docx_in, pdf_in, web_in, video_in, audio_in, audio_chords, tab_search, reconcile, pipeline, bulk)
 docs/
   bulk-ingest.md               # guía detallada de uso en lote (`songs ingest-bulk`)
 skills/                        # skills operativas (buscar-tablatura, leer-tutorial-hablado, revisar-overlay, proponer-fusion)
-tests/                         # suite unittest (62 tests)
+tests/                         # suite unittest (64 tests)
 AGENTS.md                      # contexto operativo y decisiones para agentes
 ```
 

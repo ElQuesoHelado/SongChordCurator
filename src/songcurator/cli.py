@@ -307,7 +307,7 @@ def _cmd_tab_export(args: argparse.Namespace) -> int:
 
 def _cmd_review(args: argparse.Namespace) -> int:
     try:
-        proposal = generate_review_proposal(Path(args.song_dir))
+        proposal = generate_review_proposal(Path(args.song_dir), find_refs=args.find_refs)
     except ModelError as exc:
         print(f"[error] {exc}", file=sys.stderr)
         return 2
@@ -479,6 +479,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="genera una propuesta Markdown de revisión de overlay, tutorial y fusión entre fuentes (solo lectura)",
     )
     review_parser.add_argument("song_dir", help="directorio de la canción")
+    review_parser.add_argument(
+        "--find-refs",
+        action="store_true",
+        help="buscar y anexar candidatos de referencias web externas (respetando robots.txt)",
+    )
     review_parser.add_argument("--out", help="guardar propuesta en un archivo Markdown")
     review_parser.set_defaults(func=_cmd_review)
 

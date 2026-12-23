@@ -19,8 +19,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..sheet import ChordPlacement, is_chord, normalize_latin_chord
+from .audio_chords import AcousticAnalysis, analyze_audio_file
 from .audio_in import (
     TutorialAnalysis,
+    corroborate_spoken_and_acoustic,
     parse_tutorial_transcript,
     parse_vtt_subtitles,
     transcribe_media,
@@ -443,8 +445,9 @@ def _build_document_from_observations(
     extra_notes: list[str] | None = None,
     metadata: dict[str, str] | None = None,
     tutorial_info: TutorialAnalysis | None = None,
+    acoustic: AcousticAnalysis | None = None,
 ) -> ExtractedDocument:
-    """Deduplicate consecutive OCR observations and/or spoken tutorial analysis into SectionDrafts."""
+    """Deduplicate consecutive OCR observations, spoken tutorial analysis and acoustic estimates."""
 
     notes = list(extra_notes or [])
     paired_lines: list[LineDraft] = []
@@ -490,11 +493,12 @@ def _build_document_from_observations(
 
     capo: int | None = None
     time_sig: str | None = None
+    key_est: str | None = None
     if tutorial_info is not None:
         capo = tutorial_info.capo
         time_sig = tutorial_info.time
         notes.extend(tutorial_info.notes)
-        # If visual OCR found nothing (spoken-only tutorial!), build draft from spoken chords/transcript.
+        # If visual OCR found nothing (spoken-only tutorial!), build draft from spoken chords.
         if not sections and tutorial_info.chords:
             placements = tuple(
                 ChordPlacement(chord=ch, column=i, before=0, offset=0, token="")
@@ -509,9 +513,33 @@ def _build_document_from_observations(
                 )
             )
 
+    if acoustic is not None:
+        notes.extend(corroborate_spoken_and_acoustic(tutorial_info, acoustic))
+        if acoustic.estimated_key and acoustic.key_confidence >= 0.45:
+            key_est = acoustic.estimated_key
+        # If neither OCR nor spoken chords produced sections, fall back to acoustic chords.
+        if not sections and acoustic.segments:
+            dedup_ac: list[tuple[float, str]] = []
+            for seg in acoustic.segments:
+                if not dedup_ac or dedup_ac[-1][1] != seg.chord:
+                    dedup_ac.append((seg.start, seg.chord))
+            placements = tuple(
+                ChordPlacement(chord=ch, column=i, before=0, offset=0, token="")
+                for i, (_, ch) in enumerate(dedup_ac[:64])
+            )
+            sections.append(
+                SectionDraft(
+                    label="Acordes estimados por audio (borrador acústico)",
+                    kind="instrumental",
+                    lines=(LineDraft(text="", chords=placements, timestamp=dedup_ac[0][0]),),
+                    instrumental=True,
+                )
+            )
+
     return ExtractedDocument(
         title=title,
         artist=artist,
+        key=key_est,
         time=time_sig,
         capo=capo,
         sections=tuple(sections),
@@ -529,6 +557,7 @@ def ingest_local_video(
     language: str = "es",
     asr_fallback: bool = True,
     asr_timeout: int = 1800,
+    acoustic_fallback: bool = True,
 ) -> ExtractionResult:
     observations: list[FrameObservation] = []
     issues: list[IngestIssue] = []
@@ -549,24 +578,35 @@ def ingest_local_video(
     # Spoken tutorial support: check companion .vtt or fall back to audio extraction + local ASR
     # whenever visual OCR found no paired overlay lines (or OCR was disabled for a spoken video).
     tutorial_info: TutorialAnalysis | None = None
+    speech_spans: list[tuple[float, float]] = []
     companion_vtt = sorted(path.parent.glob(f"{path.stem}*.vtt"))
     if companion_vtt:
         segments = parse_vtt_subtitles(companion_vtt[0].read_text(encoding="utf-8", errors="replace"))
         if segments:
+            speech_spans = [(s.start, s.end) for s in segments]
             tutorial_info = parse_tutorial_transcript(segments)
     elif asr_fallback and (not observations or not any(o.paired_lines for o in observations)):
         segments, asr_issues = transcribe_media(path, language=language, timeout=asr_timeout)
         issues.extend(asr_issues)
         if segments:
+            speech_spans = [(s.start, s.end) for s in segments]
             tutorial_info = parse_tutorial_transcript(segments)
+
+    # Acoustic chord & key corroboration when no clean visual overlay was found.
+    acoustic: AcousticAnalysis | None = None
+    if acoustic_fallback and (not observations or not any(o.paired_lines for o in observations)):
+        acoustic = analyze_audio_file(path, speech_intervals=speech_spans)
+        if acoustic is not None and acoustic.warning:
+            issues.append(IngestIssue("warning", "audio-acoustic-note", acoustic.warning, path.name))
 
     fallback_title = path.stem.replace("_", " ").replace("+", " ").strip()
     doc = _build_document_from_observations(
         observations,
         title=fallback_title or None,
         tutorial_info=tutorial_info,
+        acoustic=acoustic,
     )
-    adapter = "video-spoken" if (not observations and tutorial_info is not None) else "video-overlay"
+    adapter = "video-spoken" if (not observations and (tutorial_info is not None or acoustic is not None)) else "video-overlay"
     return ExtractionResult(
         adapter=adapter,
         document=doc,
@@ -674,9 +714,11 @@ def download_and_ingest_youtube(
     # 3. Parse VTT subtitles if yt-dlp retrieved any (great for spoken tutorials!).
     vtt_files = sorted(sources_dir.glob(f"{base_id}*.vtt"))
     tutorial_info: TutorialAnalysis | None = None
+    speech_spans: list[tuple[float, float]] = []
     if vtt_files:
         segments = parse_vtt_subtitles(vtt_files[0].read_text(encoding="utf-8", errors="replace"))
         if segments:
+            speech_spans = [(s.start, s.end) for s in segments]
             tutorial_info = parse_tutorial_transcript(segments)
 
     # 4. Run overlay OCR if we have the video file.
@@ -694,16 +736,20 @@ def download_and_ingest_youtube(
     # 5. Spoken-video fallback: when there are no VTT captions AND visual OCR found
     # no chord/lyric overlay (or --no-ocr was used for a spoken tutorial), extract
     # the audio track with ffmpeg and run local ASR automatically.
-    if (
-        tutorial_info is None
-        and asr_fallback
-        and video_file is not None
-        and (not observations or not any(o.paired_lines for o in observations))
-    ):
+    no_paired_overlay = not observations or not any(o.paired_lines for o in observations)
+    if tutorial_info is None and asr_fallback and video_file is not None and no_paired_overlay:
         segments, asr_issues = transcribe_media(video_file, language=language, timeout=asr_timeout)
         issues.extend(asr_issues)
         if segments:
+            speech_spans = [(s.start, s.end) for s in segments]
             tutorial_info = parse_tutorial_transcript(segments)
+
+    # 6. Acoustic pitch/chord corroboration when visual overlay is absent.
+    acoustic: AcousticAnalysis | None = None
+    if video_file is not None and no_paired_overlay:
+        acoustic = analyze_audio_file(video_file, speech_intervals=speech_spans)
+        if acoustic is not None and acoustic.warning:
+            issues.append(IngestIssue("warning", "audio-acoustic-note", acoustic.warning, base_id))
 
     doc = _build_document_from_observations(
         observations,
@@ -712,8 +758,9 @@ def download_and_ingest_youtube(
         extra_notes=notes,
         metadata=metadata,
         tutorial_info=tutorial_info,
+        acoustic=acoustic,
     )
-    adapter = "youtube-spoken" if (not observations and tutorial_info is not None) else "youtube-video"
+    adapter = "youtube-spoken" if (not observations and (tutorial_info is not None or acoustic is not None)) else "youtube-video"
     saved_path = video_file or meta_path
     return saved_path, "video-youtube", ExtractionResult(
         adapter=adapter,

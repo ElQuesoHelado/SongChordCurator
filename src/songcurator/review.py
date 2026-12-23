@@ -13,12 +13,29 @@ approval.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .ingest.contract import document_from_dict, normalize_text
+from .ingest.tab_search import render_search_markdown, search_tabs
 from .model import ModelError, load_song
+
+_NOISE_TITLE_RE = re.compile(
+    r"\b(?:tutorial|guitarra|guitar|acordes|chords|cover|versi[oó]n|originales|original|f[aá]cil|paso\s+a\s+paso|lesson|how\s+to\s+play)\b",
+    re.IGNORECASE,
+)
+
+
+def clean_reference_query(title: str) -> str:
+    """Strip tutorial/cover noise and emojis from a title before searching external chord refs."""
+
+    cleaned = _NOISE_TITLE_RE.sub(" ", title)
+    cleaned = re.sub(r"[^\w\sáéíóúÁÉÍÓÚñÑüÜ'-]", " ", cleaned)
+    cleaned = re.sub(r"\s+-\s+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -")
+    return cleaned or title.strip()
 
 
 @dataclass(frozen=True)
@@ -69,8 +86,17 @@ def _index_doc_lines(doc: Any) -> dict[str, tuple[str, list[str]]]:
     return indexed
 
 
-def generate_review_proposal(song_dir: Path) -> str:
-    """Inspect a song directory and return a Markdown curation & merge proposal."""
+def generate_review_proposal(
+    song_dir: Path,
+    *,
+    find_refs: bool = False,
+) -> str:
+    """Inspect a song directory and return a Markdown curation & merge proposal.
+
+    When ``find_refs=True``, also queries external chord/tab references via
+    ``search_tabs`` (respecting ``robots.txt``) and appends ranked candidate
+    URLs for human approval.
+    """
 
     song_dir = Path(song_dir)
     song = load_song(song_dir)
@@ -117,19 +143,21 @@ def generate_review_proposal(song_dir: Path) -> str:
                     lines.append(f"  - {ts}`{ch}`{text_part}")
             lines.append("")
 
-    # 3. Spoken tutorial / audio evidence (leer-tutorial-hablado).
+    # 3. Spoken tutorial / audio + acoustic evidence (leer-tutorial-hablado).
     audio_evs = [
         ev
         for ev in evidences
         if ev.adapter in {"audio", "video-spoken", "youtube-spoken"}
-        or any("transcripción" in n.lower() for n in ev.document.notes)
+        or any("transcripción" in n.lower() or "por audio" in n.lower() for n in ev.document.notes)
     ]
     if audio_evs:
-        lines.append("## 3. Evidencia de tutorial hablado / audio (`leer-tutorial-hablado`)")
+        lines.append("## 3. Evidencia hablada y análisis acústico (`leer-tutorial-hablado`)")
         lines.append("")
         for ev in audio_evs:
-            lines.append(f"### Fuente `{ev.source_id}`")
+            lines.append(f"### Fuente `{ev.source_id}` (`{ev.adapter}`)")
             lines.append("")
+            if ev.document.key:
+                lines.append(f"- Tonalidad estimada: **{ev.document.key}**")
             if ev.document.capo is not None:
                 lines.append(f"- Cejilla detectada: traste **{ev.document.capo}**")
             if ev.document.time:
@@ -138,7 +166,25 @@ def generate_review_proposal(song_dir: Path) -> str:
                 lines.append(f"- {note}")
             for issue in ev.issues:
                 lines.append(f"- Aviso (`{issue.get('code')}`): {issue.get('message')}")
+            transcript_file = song_dir / "extracted" / f"{ev.source_id}.transcript.txt"
+            if transcript_file.is_file():
+                lines.append(f"- Transcripción completa guardada en `extracted/{transcript_file.name}`.")
             lines.append("")
+        clean_q = clean_reference_query(song.title)
+        artist_flag = f' --artist "{song.artist}"' if song.artist else ""
+        lines.append(
+            f"> **Recomendación de contraste:** cruzar lo hablado/acústico con una referencia externa usando "
+            f"`songs search-tabs \"{clean_q}\"{artist_flag}` (o `songs review {song_dir} --find-refs`)."
+        )
+        lines.append("")
+
+    if find_refs:
+        clean_q = clean_reference_query(song.title)
+        ref_report = search_tabs(clean_q, artist=song.artist or song.composer, kind="chords", limit=8)
+        lines.append("## 3b. Referencias externas sugeridas (`--find-refs`)")
+        lines.append("")
+        lines.append(render_search_markdown(ref_report))
+        lines.append("")
 
     # 4. Cross-source comparison and merge proposal (proponer-fusion).
     lines.append("## 4. Comparación entre fuentes y propuesta de fusión (`proponer-fusion`)")

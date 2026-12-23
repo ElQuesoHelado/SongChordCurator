@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..sheet import ChordPlacement, is_chord
+from .audio_chords import AcousticAnalysis, analyze_audio_file
 from .contract import (
     ExtractedDocument,
     ExtractionResult,
@@ -46,7 +47,15 @@ _SPOKEN_SPANISH_ROOTS = {
 _SPOKEN_ES_CHORD_RE = re.compile(
     r"\b(do|re|mi|fa|sol|la|si)\s*"
     r"(sostenido|bemol)?"
-    r"\s*(mayor|menor\s*s[eé]ptima|menor\s*7|menor|s[eé]ptima|siete|7|disminuido|aumentado|sus\s*[24]|novena)\b",
+    r"\s*(mayor\s*s[eé]ptima|mayor\s*7|maj\s*7|mayor|menor\s*s[eé]ptima|menor\s*7|menor|s[eé]ptima|siete|7|disminuido|aumentado|sus\s*[24]|add\s*9|novena)"
+    r"(?:\s+(?:con\s+bajo\s+en|sobre)\s+(do|re|mi|fa|sol|la|si)\s*(sostenido|bemol)?)?\b",
+    re.IGNORECASE,
+)
+# Explicit context cues for bare major chords (e.g. "acorde de Sol", "pasamos a Re").
+_SPOKEN_ES_CONTEXT_RE = re.compile(
+    r"\b(?:acorde\s+de\s+|ponemos\s+(?:un\s+)?|pasamos\s+a\s+(?:un\s+)?|vamos\s+a\s+(?:un\s+)?)"
+    r"(do|re|mi|fa|sol|la|si)(?:\s*(sostenido|bemol))?"
+    r"(?:\s+(?:con\s+bajo\s+en|sobre)\s+(do|re|mi|fa|sol|la|si)(?:\s*(sostenido|bemol))?)?\b",
     re.IGNORECASE,
 )
 # Bare major chord names in a comma/conjunction chord list (e.g. "re 7, sol" or "la menor y do").
@@ -56,7 +65,12 @@ _SPOKEN_ES_BARE_LIST_RE = re.compile(
     re.IGNORECASE,
 )
 _SPOKEN_EN_CHORD_RE = re.compile(
-    r"\b([A-G])\s*(sharp|flat)?\s*(minor\s*seven(?:th)?|minor\s*7|minor|major\s*seven(?:th)?|major\s*7|major|seven(?:th)?|diminished|augmented|sus\s*[24])\b",
+    r"\b([A-G])\s*(sharp|flat)?\s*(minor\s*seven(?:th)?|minor\s*7|minor|major\s*seven(?:th)?|major\s*7|major|seven(?:th)?|diminished|augmented|sus\s*[24]|add\s*9)"
+    r"(?:\s+(?:over|slash)\s+([A-G])\s*(sharp|flat)?)?\b",
+    re.IGNORECASE,
+)
+_VOICING_CUE_RE = re.compile(
+    r"\b(?:dedo\s+\d|traste\s+\d|(?:primera|segunda|tercera|cuarta|quinta|sexta|\d+[aª]?)\s+cuerda|fret\s+\d|string\s+\d)\b",
     re.IGNORECASE,
 )
 _CAPO_SPOKEN_RE = re.compile(
@@ -114,6 +128,7 @@ class TutorialAnalysis:
     section_cues: tuple[tuple[float, str], ...]
     notes: tuple[str, ...]
     full_text: str
+    voicing_cues: tuple[tuple[float, str], ...] = ()
 
 
 def _format_ts(seconds: float) -> str:
@@ -158,7 +173,9 @@ def _spoken_es_match_to_chord(match: re.Match[str]) -> str | None:
     acc_word = (match.group(2) or "").lower()
     acc = "#" if acc_word == "sostenido" else ("b" if acc_word == "bemol" else "")
     qual_word = " ".join(match.group(3).lower().split())
-    if qual_word in {"menor séptima", "menor septima", "menor 7"}:
+    if qual_word in {"mayor séptima", "mayor septima", "mayor 7", "maj 7", "maj7"}:
+        suffix = "maj7"
+    elif qual_word in {"menor séptima", "menor septima", "menor 7"}:
         suffix = "m7"
     elif qual_word == "menor":
         suffix = "m"
@@ -172,13 +189,19 @@ def _spoken_es_match_to_chord(match: re.Match[str]) -> str | None:
         suffix = "aug"
     elif qual_word.startswith("sus"):
         suffix = qual_word.replace(" ", "")
+    elif qual_word.startswith("add"):
+        suffix = qual_word.replace(" ", "")
     elif qual_word == "novena":
         suffix = "9"
-    elif qual_word == "sexta":
-        suffix = "6"
     else:
         suffix = ""
-    chord = f"{root}{acc}{suffix}"
+    bass = ""
+    if match.lastindex and match.lastindex >= 4 and match.group(4):
+        b_root = _SPOKEN_SPANISH_ROOTS[match.group(4).lower()]
+        b_acc_word = (match.group(5) or "").lower() if match.lastindex >= 5 else ""
+        b_acc = "#" if b_acc_word == "sostenido" else ("b" if b_acc_word == "bemol" else "")
+        bass = f"/{b_root}{b_acc}"
+    chord = f"{root}{acc}{suffix}{bass}"
     return chord if is_chord(chord) else None
 
 
@@ -201,19 +224,69 @@ def _spoken_en_match_to_chord(match: re.Match[str]) -> str | None:
         suffix = "dim"
     elif qual_word == "augmented":
         suffix = "aug"
-    elif qual_word.startswith("sus"):
+    elif qual_word.startswith(("sus", "add")):
         suffix = qual_word.replace(" ", "")
     else:
         suffix = ""
-    chord = f"{root}{acc}{suffix}"
+    bass = ""
+    if match.lastindex and match.lastindex >= 4 and match.group(4):
+        b_root = match.group(4).upper()
+        b_acc_word = (match.group(5) or "").lower() if match.lastindex >= 5 else ""
+        b_acc = "#" if b_acc_word == "sharp" else ("b" if b_acc_word == "flat" else "")
+        bass = f"/{b_root}{b_acc}"
+    chord = f"{root}{acc}{suffix}{bass}"
     return chord if is_chord(chord) else None
 
 
+def _base_chord_family(chord: str) -> str:
+    """Normalize enharmonics and strip 7th/tensions for speech-vs-audio corroboration."""
+
+    head = chord.split("/")[0]
+    m = re.match(r"^([A-G][#b]?)(m)?", head)
+    if not m:
+        return head
+    enharmonic = {"Db": "C#", "D#": "Eb", "Gb": "F#", "G#": "Ab", "A#": "Bb"}
+    root = enharmonic.get(m.group(1), m.group(1))
+    qual = "m" if m.group(2) == "m" else ""
+    return f"{root}{qual}"
+
+
+def corroborate_spoken_and_acoustic(
+    tutorial_info: TutorialAnalysis | None,
+    acoustic: AcousticAnalysis | None,
+) -> list[str]:
+    """Compare spoken transcript chords against acoustic audio estimates."""
+
+    notes: list[str] = []
+    if acoustic is None:
+        return notes
+    notes.extend(acoustic.notes)
+    if tutorial_info is None or not tutorial_info.chords or not acoustic.top_chords:
+        return notes
+
+    spoken_unique = list(dict.fromkeys(ch for _, ch in tutorial_info.chords))
+    acoustic_families = {_base_chord_family(ch) for ch in acoustic.top_chords}
+    spoken_families = {_base_chord_family(ch) for ch in spoken_unique}
+
+    corroborated = [ch for ch in spoken_unique if _base_chord_family(ch) in acoustic_families]
+    spoken_only = [ch for ch in spoken_unique if _base_chord_family(ch) not in acoustic_families]
+    audio_only = [ch for ch in acoustic.top_chords if _base_chord_family(ch) not in spoken_families]
+
+    if corroborated:
+        notes.append(f"Acordes corroborados (voz + audio): {', '.join(corroborated)}.")
+    if spoken_only:
+        notes.append(f"Acordes solo nombrados en voz (verificar en grabación): {', '.join(spoken_only)}.")
+    if audio_only:
+        notes.append(f"Acordes solo estimados por audio (posible ruido o acordes de paso): {', '.join(audio_only[:6])}.")
+    return notes
+
+
 def parse_tutorial_transcript(segments: list[TranscriptSegment]) -> TutorialAnalysis:
-    """Extract spoken chord mentions, section cues, capo and time signature from a transcript."""
+    """Extract spoken chord mentions, section cues, voicings, capo and time signature."""
 
     chords: list[tuple[float, str]] = []
     section_cues: list[tuple[float, str]] = []
+    voicing_cues: list[tuple[float, str]] = []
     capo: int | None = None
     time_sig: str | None = None
     notes: list[str] = []
@@ -227,6 +300,23 @@ def parse_tutorial_transcript(segments: list[TranscriptSegment]) -> TutorialAnal
             if chord:
                 found_in_seg.append((match.start(), chord))
                 matched_spans.append((match.start(), match.end()))
+        for match in _SPOKEN_ES_CONTEXT_RE.finditer(seg.text):
+            start, end = match.start(1), match.end()
+            if any(s <= start < e for s, e in matched_spans):
+                continue
+            root = _SPOKEN_SPANISH_ROOTS[match.group(1).lower()]
+            acc_word = (match.group(2) or "").lower()
+            acc = "#" if acc_word == "sostenido" else ("b" if acc_word == "bemol" else "")
+            bass = ""
+            if match.group(3):
+                b_root = _SPOKEN_SPANISH_ROOTS[match.group(3).lower()]
+                b_acc_word = (match.group(4) or "").lower()
+                b_acc = "#" if b_acc_word == "sostenido" else ("b" if b_acc_word == "bemol" else "")
+                bass = f"/{b_root}{b_acc}"
+            chord = f"{root}{acc}{bass}"
+            if is_chord(chord):
+                found_in_seg.append((start, chord))
+                matched_spans.append((start, end))
         for match in _SPOKEN_EN_CHORD_RE.finditer(seg.text):
             chord = _spoken_en_match_to_chord(match)
             if chord:
@@ -249,6 +339,10 @@ def parse_tutorial_transcript(segments: list[TranscriptSegment]) -> TutorialAnal
         for _, chord in found_in_seg:
             if not chords or chords[-1][1] != chord:
                 chords.append((seg.start, chord))
+
+        if _VOICING_CUE_RE.search(seg.text):
+            snippet = seg.text if len(seg.text) <= 120 else seg.text[:117] + "…"
+            voicing_cues.append((seg.start, snippet))
 
         cue_match = _SECTION_CUE_RE.search(seg.text)
         if cue_match:
@@ -277,6 +371,8 @@ def parse_tutorial_transcript(segments: list[TranscriptSegment]) -> TutorialAnal
     if section_cues:
         cues_str = ", ".join(f"[{_format_ts(ts)}] {cue}" for ts, cue in section_cues[:20])
         notes.append(f"Secciones mencionadas en tutorial: {cues_str}.")
+    if voicing_cues:
+        notes.append(f"Indicaciones de digitación/trastes detectadas: {len(voicing_cues)} segmento(s) (ver transcripción).")
     if capo is not None:
         notes.append(f"Cejilla mencionada en transcripción: traste {capo}.")
     if time_sig is not None:
@@ -290,6 +386,7 @@ def parse_tutorial_transcript(segments: list[TranscriptSegment]) -> TutorialAnal
         section_cues=tuple(section_cues),
         notes=tuple(notes),
         full_text=full_text,
+        voicing_cues=tuple(voicing_cues),
     )
 
 
@@ -499,6 +596,7 @@ def ingest_audio_file(
     *,
     language: str = "es",
     asr_timeout: int = 1800,
+    acoustic_analysis: bool = True,
 ) -> ExtractionResult:
     tags = _probe_audio_metadata(path)
     segments, issues = transcribe_media(path, language=language, timeout=asr_timeout)
@@ -512,7 +610,9 @@ def ingest_audio_file(
     sections: list[SectionDraft] = []
     capo: int | None = None
     time_sig: str | None = None
+    key_est: str | None = None
     extracted_text: str | None = None
+    analysis: TutorialAnalysis | None = None
 
     if segments:
         analysis = parse_tutorial_transcript(segments)
@@ -533,13 +633,53 @@ def ingest_audio_file(
                     instrumental=True,
                 )
             )
-        else:
-            lyric_lines = tuple(LineDraft(text=seg.text, chords=(), timestamp=seg.start) for seg in segments)
-            sections.append(SectionDraft(label="Transcripción de audio", kind="verse", lines=lyric_lines))
+
+    acoustic: AcousticAnalysis | None = None
+    if acoustic_analysis:
+        speech_spans = [(s.start, s.end) for s in segments]
+        acoustic = analyze_audio_file(path, speech_intervals=speech_spans)
+        if acoustic is not None:
+            notes.extend(corroborate_spoken_and_acoustic(analysis, acoustic))
+            if acoustic.estimated_key and acoustic.key_confidence >= 0.45:
+                key_est = acoustic.estimated_key
+            if acoustic.warning:
+                issues.append(IngestIssue("warning", "audio-acoustic-note", acoustic.warning, path.name))
+            # If no spoken chords were detected (e.g. cover/instrumental), build draft from acoustic chords.
+            if not sections and acoustic.segments:
+                dedup_chords: list[tuple[float, str]] = []
+                for seg in acoustic.segments:
+                    if not dedup_chords or dedup_chords[-1][1] != seg.chord:
+                        dedup_chords.append((seg.start, seg.chord))
+                placements = tuple(
+                    ChordPlacement(chord=ch, column=i, before=0, offset=0, token="")
+                    for i, (_, ch) in enumerate(dedup_chords[:64])
+                )
+                sections.append(
+                    SectionDraft(
+                        label="Acordes estimados por audio (borrador acústico)",
+                        kind="instrumental",
+                        lines=(LineDraft(text="", chords=placements, timestamp=dedup_chords[0][0]),),
+                        instrumental=True,
+                    )
+                )
+                issues.append(
+                    IngestIssue(
+                        "warning",
+                        "audio-acoustic-draft",
+                        f"acordes estimados por análisis acústico ({len(dedup_chords)} cambios, "
+                        f"confianza media {int(acoustic.mean_confidence * 100)}%); revisar o contrastar con referencias.",
+                        path.name,
+                    )
+                )
+
+    if not sections and segments:
+        lyric_lines = tuple(LineDraft(text=seg.text, chords=(), timestamp=seg.start) for seg in segments)
+        sections.append(SectionDraft(label="Transcripción de audio", kind="verse", lines=lyric_lines))
 
     doc = ExtractedDocument(
         title=title or None,
         artist=artist,
+        key=key_est,
         time=time_sig,
         capo=capo,
         sections=tuple(sections),
