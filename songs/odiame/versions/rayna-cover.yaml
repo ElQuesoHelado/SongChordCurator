@@ -1,0 +1,162 @@
+song_id: odiame
+id: rayna-cover
+label: Cover de Rayna (vals criollo)
+key: Em
+time: 3/4
+capo: 0
+default_variant: sol
+alignment: strict
+variants:
+  sol:
+    label: Video · Sol
+    description: "«Que tan sólo se odia lo querido» usa Sol mayor (G)."
+  do:
+    label: Original · Do
+    description: "«Que tan sólo se odia lo querido» usa Do mayor (C), según la nota del autor del video."
+lyric_tracks:
+  es:
+    label: Español (cifra del video)
+sections:
+  estrofa_1:
+    label: Estrofa 1
+    kind: verse
+    chords:
+      - id: v1-l1-em
+        chords: {sol: Em, do: Em}
+      - id: v1-l1-b7
+        chords: {sol: B7, do: B7}
+      - id: v1-l1-em-2
+        chords: {sol: Em, do: Em}
+      - id: v1-l2-e7
+        chords: {sol: E7, do: E7}
+      - id: v1-l2-am
+        chords: {sol: Am, do: Am}
+      - id: v1-l3-d7
+        chords: {sol: D7, do: D7}
+      - id: v1-l3-g
+        chords: {sol: G, do: G}
+      - id: v1-l4-b7
+        chords: {sol: B7, do: B7}
+      - id: v1-l4-em
+        chords: {sol: Em, do: Em}
+    lyrics:
+      es:
+        - text: Ódiame por piedad yo te lo pido
+          anchors:
+            - {event: v1-l1-em, before: 0, offset: 0}
+            - {event: v1-l1-b7, before: 2, offset: 3}
+            - {event: v1-l1-em-2, before: 6, offset: 0}
+        - text: Odiame sin medida ni clemencia
+          anchors:
+            - {event: v1-l2-e7, before: 0, offset: 0}
+            - {event: v1-l2-am, before: 4, offset: 3}
+        - text: Odio quiero más que indiferencia
+          anchors:
+            - {event: v1-l3-d7, before: 0, offset: 0}
+            - {event: v1-l3-g, before: 4, offset: 6}
+        - text: Porque el rencor hiere menos que el olvido
+          anchors:
+            - {event: v1-l4-b7, before: 2, offset: 3}
+            - {event: v1-l4-em, before: 7, offset: 1}
+  estribillo:
+    label: Estribillo
+    kind: chorus
+    chords:
+      - id: est-l1-d7
+        chords: {sol: D7, do: D7}
+      - id: est-l1-g
+        chords: {sol: G, do: G}
+      - id: est-l2-d7
+        chords: {sol: D7, do: D7}
+      - id: est-l2-g
+        chords: {sol: G, do: G}
+      - id: est-l3-b7
+        chords: {sol: B7, do: B7}
+      - id: est-l3-em
+        chords: {sol: Em, do: Em}
+      - id: est-l4-sol-do
+        chords: {sol: G, do: C}
+      - id: est-l4-b7
+        chords: {sol: B7, do: B7}
+      - id: est-l4-em
+        chords: {sol: Em, do: Em}
+    lyrics:
+      es:
+        - text: Si tú me odias quedaré yo convencido
+          anchors:
+            - {event: est-l1-d7, before: 3, offset: 0}
+            - {event: est-l1-g, before: 6, offset: 6}
+        - text: De que me amaste mujer con insistencia
+          anchors:
+            - {event: est-l2-d7, before: 3, offset: 1}
+            - {event: est-l2-g, before: 6, offset: 5}
+        - text: Pero ten presente de acuerdo a la experiencia
+          anchors:
+            - {event: est-l3-b7, before: 2, offset: 3}
+            - {event: est-l3-em, before: 7, offset: 4}
+        - text: Que tan sólo se odia lo querido
+          anchors:
+            - {event: est-l4-sol-do, before: 0, offset: 0}
+            - {event: est-l4-b7, before: 4, offset: 0}
+            - {event: est-l4-em, before: 6, offset: 3}
+  estrofa_2:
+    label: Estrofa 2
+    kind: verse
+    chords:
+      - id: v2-l1-em
+        chords: {sol: Em, do: Em}
+      - id: v2-l1-b7
+        chords: {sol: B7, do: B7}
+      - id: v2-l1-em-2
+        chords: {sol: Em, do: Em}
+      - id: v2-l2-e7
+        chords: {sol: E7, do: E7}
+      - id: v2-l2-am
+        chords: {sol: Am, do: Am}
+      - id: v2-l3-d7
+        chords: {sol: D7, do: D7}
+      - id: v2-l3-g
+        chords: {sol: G, do: G}
+      - id: v2-l4-b7
+        chords: {sol: B7, do: B7}
+      - id: v2-l4-em
+        chords: {sol: Em, do: Em}
+    lyrics:
+      es:
+        - text: Qué vale más yo humilde y tú orgullosa
+          anchors:
+            - {event: v2-l1-em, before: 2, offset: 0}
+            - {event: v2-l1-b7, before: 4, offset: 2}
+            - {event: v2-l1-em-2, before: 7, offset: 4}
+        - text: O vale más tu débil hermosura
+          anchors:
+            - {event: v2-l2-e7, before: 2, offset: 0}
+            - {event: v2-l2-am, before: 5, offset: 5}
+        - text: Piensa que en el fondo de la fosa
+          anchors:
+            - {event: v2-l3-d7, before: 0, offset: 0}
+            - {event: v2-l3-g, before: 7, offset: 0}
+        - text: Llevaremos la misma vestidura
+          anchors:
+            - {event: v2-l4-b7, before: 0, offset: 5}
+            - {event: v2-l4-em, before: 3, offset: 5}
+order:
+  - {section: estrofa_1, repeat: 2}
+  - {section: estribillo}
+  - {section: estrofa_2, repeat: 2}
+  - {section: estribillo}
+sources:
+  - texto-corregido
+  - video-cover-rayna
+  - video-tutorial-rayna
+notes:
+  - La letra, la progresión y la estructura provienen de sources/texto-corregido.txt (Google Doc del tutorial, Arial 11).
+  - El texto fuente indica «Repite toda la estrofa anterior» al final de cada estrofa; se modela con repeat=2 en el orden.
+  - "Los anclajes se derivan con métricas de Arial para conservar la posición visual original, incluidos acordes a mitad de palabra (p. ej. ren[B7]cor, o[Em]lvido). No se redondean a inicios de palabra."
+  - "`songs check` re-analiza la fuente y avisa si algún anclaje canónico se aparta de la posición que le da el documento (alignment-drift)."
+  - "La variante `sol` reproduce la cifra del video; la variante `do` aplica la nota del autor sobre la versión original."
+  - La letra se conserva literal a la fuente, incluidas las grafías «Odiame» / «Ódiame».
+  - Cada exportación lleva subtítulo propio (Video · Sol / Original · Do) para distinguir las variantes en Campfire.
+review:
+  - Verificar en Campfire que la alineación coincide con la cifra del Google Doc y con el cover de Rayna.
+  - Extraer digitación/voicings y el punteo del cover/tutorial y del enlace de Google Drive.

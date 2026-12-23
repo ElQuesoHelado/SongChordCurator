@@ -1,0 +1,58 @@
+schema: 1
+id: odiame
+title: Ódiame
+composer: Rafael Otero López
+year: 1913
+rhythm: Vals criollo
+tags:
+  - vals-criollo
+  - peruano
+  - guitarra
+  - voz
+notes:
+  - La letra se basa en los poemas «Último Ruego» de Federico Barreto (Perú) y «A» de Guillermo Valencia (Colombia).
+  - El texto fuente usa Sol mayor en «Que tan sólo se odia lo querido»; la versión original usaba Do mayor. Ambas se conservan como variantes de acorde de una misma versión (una sola versión, dos variantes; no son dos arreglos distintos).
+  - En Campfire cada exportación lleva un subtítulo propio (por ejemplo «Ódiame (Video · Sol)») para distinguir las variantes en la biblioteca.
+sources:
+  - id: texto-corregido
+    kind: text
+    title: Cifra corregida de la versión del video
+    roles:
+      - lyrics
+      - chords
+      - structure
+      - metadata
+    path: sources/texto-corregido.txt
+    url: https://docs.google.com/document/d/1-2hsj84ddbD5UlJ_IYbKgEouGcd66keUro7G_EXuUGA/edit
+    layout:
+      font: Arial
+    language: es
+    notes: >-
+      Copia íntegra del Google Doc enlazado en el tutorial. Está escrito en
+      Arial 11 (proporcional), así que los acordes se alinean con métricas de
+      Arial, no contando columnas. Incluye la letra, la progresión y las notas
+      del autor sobre Sol vs. Do y sobre la fuente poética.
+  - id: video-cover-rayna
+    kind: video-youtube
+    title: "Ódiame - cover (versión Julio Jaramillo) — Rayna música"
+    roles:
+      - performance
+      - audio-reference
+      - video-overlay
+    url: https://www.youtube.com/watch?v=JOJr0iryoLk
+    notes: >-
+      Cover de referencia (3:04). Muestra acordes en pantalla; la descripción
+      enlaza tabs del punteo en Google Drive. Pendiente de extracción.
+  - id: video-tutorial-rayna
+    kind: video-youtube
+    title: "Ódiame - Julio Jaramillo tutorial guitarra — Rayna música"
+    roles:
+      - tutorial
+      - voicing-reference
+    url: https://www.youtube.com/watch?v=Psbzkr1xrKQ
+    notes: >-
+      Tutorial hablado (13:54). La descripción enlaza una cifra en Google Docs.
+      Pendiente de transcripción y extracción de digitación.
+versions:
+  - id: rayna-cover
+    file: versions/rayna-cover.yaml
