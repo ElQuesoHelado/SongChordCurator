@@ -40,6 +40,7 @@ _SUPPORTED_EXTS = {
     ".cho", ".chopro", ".crd", ".chordpro",
     ".docx",
     ".pdf",
+    ".gp", ".gp7", ".gp8", ".gpif",
     ".html", ".htm",
     ".mp4", ".mkv", ".webm", ".mov", ".avi",
     ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".opus",
@@ -162,7 +163,7 @@ def _classify_plan(files: list[Path], links: list[str]) -> tuple[str, str | None
         return "multi-source", None
     single = files[0]
     ext = single.suffix.lower()
-    if ext == ".pdf":
+    if ext in {".pdf", ".gp", ".gp7", ".gp8", ".gpif"}:
         return "tab-pdf", None
     if ext in {".cho", ".chopro", ".crd", ".chordpro", ".docx"}:
         return "sheet", None
@@ -348,7 +349,7 @@ def _export_tabs_for_song(song_dir: Path, song_id: str, files: tuple[Path, ...])
     exported: list[str] = []
     exports_dir = song_dir / "exports"
     for f in files:
-        if f.suffix.lower() not in {".pdf", ".txt", ".md", ".tab"}:
+        if f.suffix.lower() not in {".pdf", ".txt", ".md", ".tab", ".gp", ".gp7", ".gp8", ".gpif"}:
             continue
         try:
             track = parse_tablature_file(f)

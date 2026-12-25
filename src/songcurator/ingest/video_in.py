@@ -11,15 +11,24 @@ Supports:
 
 from __future__ import annotations
 
+import concurrent.futures
+import difflib
 import json
+import os
 import re
 import tempfile
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..metrics import ARIAL
 from ..sheet import ChordPlacement, is_chord, normalize_latin_chord, parse_section_header
-from .audio_chords import AcousticAnalysis, analyze_audio_file, estimate_voicings_for_spoken_chords
+from .audio_chords import (
+    AcousticAnalysis,
+    analyze_audio_file,
+    decode_audio_to_float32_16k,
+    estimate_voicings_for_spoken_chords,
+)
 from .audio_in import (
     TutorialAnalysis,
     corroborate_spoken_and_acoustic,
@@ -34,6 +43,7 @@ from .contract import (
     IngestIssue,
     LineDraft,
     SectionDraft,
+    normalize_match_key,
     slugify,
 )
 from .tools import require_tool, run_tool, tool_path
@@ -163,18 +173,113 @@ def _cluster_visual_lines(words: list[OcrWord]) -> list[list[OcrWord]]:
     return groups
 
 
+_TUNING_LOW_TO_HIGH = ("E", "A", "D", "G", "B", "E")
+_TUNING_HIGH_TO_LOW = ("E", "B", "G", "D", "A", "E")
+_STRING_LABEL_TOKENS = {"e", "E", "A", "D", "G", "B"}
+_VALID_STRING_LABEL_RUNS: frozenset[tuple[str, ...]] = frozenset(
+    seq[start:end]
+    for seq in (_TUNING_LOW_TO_HIGH, _TUNING_HIGH_TO_LOW)
+    for start in range(len(seq))
+    for end in range(start + 4, len(seq) + 1)
+)
+
+
+def _as_string_label(text: str) -> str | None:
+    cleaned = text.strip(".,;:!?()[]{}|\"'").strip()
+    if cleaned in _STRING_LABEL_TOKENS:
+        return cleaned.upper()
+    return None
+
+
+def _is_string_label_sequence(labels: list[str]) -> bool:
+    return tuple(labels) in _VALID_STRING_LABEL_RUNS
+
+
+def _strip_vertical_string_labels(words: list[OcrWord], *, x_tol: int = 25) -> list[OcrWord]:
+    """Exclude vertical guitar-diagram string labels (e/B/G/D/A/E or E/A/D/G/B/e)."""
+
+    if len(words) < 4:
+        return words
+
+    candidates: list[tuple[int, str, OcrWord]] = []
+    for idx, word in enumerate(words):
+        label = _as_string_label(word.text)
+        if label is not None:
+            candidates.append((idx, label, word))
+    if len(candidates) < 4:
+        return words
+
+    heights = sorted(w.height for w in words if w.height > 0)
+    median_h = heights[len(heights) // 2] if heights else 20
+    min_y_step = max(4.0, median_h * 0.35)
+    max_y_gap = max(180.0, median_h * 8.0)
+
+    candidates.sort(key=lambda item: (item[2].left, item[2].top))
+    columns: list[list[tuple[int, str, OcrWord]]] = []
+    for item in candidates:
+        placed = False
+        for col in columns:
+            avg_left = sum(entry[2].left for entry in col) / len(col)
+            if abs(item[2].left - avg_left) <= x_tol:
+                col.append(item)
+                placed = True
+                break
+        if not placed:
+            columns.append([item])
+
+    excluded_indices: set[int] = set()
+    for col in columns:
+        if len(col) < 4:
+            continue
+        col.sort(key=lambda item: (item[2].top, item[2].left))
+        stacks: list[list[tuple[int, str, OcrWord]]] = [[col[0]]]
+        for entry in col[1:]:
+            dy = entry[2].top - stacks[-1][-1][2].top
+            if min_y_step <= dy <= max_y_gap:
+                stacks[-1].append(entry)
+            elif dy < min_y_step:
+                # Ignore duplicate baseline collisions inside the same row.
+                continue
+            else:
+                stacks.append([entry])
+
+        for stack in stacks:
+            if len(stack) < 4:
+                continue
+            labels = [entry[1] for entry in stack]
+            n = len(labels)
+            for start in range(n - 3):
+                for end in range(n, start + 3, -1):
+                    if _is_string_label_sequence(labels[start:end]):
+                        for entry in stack[start:end]:
+                            excluded_indices.add(entry[0])
+                        break
+
+    if not excluded_indices:
+        return words
+    return [word for idx, word in enumerate(words) if idx not in excluded_indices]
+
+
 def _is_visual_chord_line(group: list[OcrWord]) -> list[tuple[str, OcrWord]] | None:
     chords: list[tuple[str, OcrWord]] = []
     non_chords = 0
+    content_tokens: list[str] = []
     for word in group:
+        if word.text in {"|", "-", "/", "•", "·"}:
+            continue
+        content_tokens.append(word.text)
         chord = _clean_ocr_chord(word.text)
         if chord is not None:
             chords.append((chord, word))
-        elif word.text not in {"|", "-", "/", "•", "·"}:
+        else:
             non_chords += 1
-    if chords and non_chords == 0:
-        return chords
-    return None
+    if not chords or non_chords != 0:
+        return None
+    labels = [_as_string_label(tok) for tok in content_tokens]
+    if len(labels) >= 4 and all(lbl is not None for lbl in labels):
+        if _is_string_label_sequence([lbl for lbl in labels if lbl is not None]):
+            return None
+    return chords
 
 
 def _pair_ocr_chord_and_lyric_line(
@@ -193,9 +298,14 @@ def _pair_ocr_chord_and_lyric_line(
         for idx, lword in enumerate(lyric_words):
             if lword.width <= 0 or not lword.text:
                 continue
-            char_w = lword.width / max(len(lword.text), 1)
+            em_positions = ARIAL.positions(lword.text)
+            total_em = em_positions[-1]
             for offset in range(len(lword.text) + 1):
-                boundary_x = lword.left + offset * char_w
+                if total_em > 1e-9:
+                    frac = em_positions[offset] / total_em
+                else:
+                    frac = offset / max(len(lword.text), 1)
+                boundary_x = lword.left + frac * lword.width
                 dist = abs(cx - boundary_x)
                 if dist < best_dist:
                     best_dist = dist
@@ -217,11 +327,34 @@ def _pair_ocr_chord_and_lyric_line(
 
 
 _WATERMARK_RE = re.compile(
-    r"\b(?:created\s+with|guitar\s*pro|subscribe|patreon|youtube|tempo|bpm|tuning|standard\s+tuning|let\s+ring|palm\s+mute)\b",
+    r"\b(?:created\s+with|guitar\s*pro|subscribe|suscr[ií]bete|patreon|youtube|tempo|bpm|"
+    r"tuning|standard\s+tuning|let\s+ring|palm\s+mute|busca\s+al\s+final|dale\s+like|siguiente\s+v[ií]deo)\b",
     re.IGNORECASE,
 )
+_DIAGRAM_MUTE_PREFIX_RE = re.compile(r"^(?:[xXoO0]\s+){2,}")
+_OCR_NOISE_TOKEN_RE = re.compile(r"^[\W_]+$")
 _TAB_TECH_TOKENS = {"h", "p", "b", "r", "s", "x", "sl", "pm", "nh", "ah", "tr", "vib", "full", "pre", "bend"}
 _VOWELS = set("aeiouáéíóúüàèìòùäëïöüAEIOUÁÉÍÓÚÜÀÈÌÒÙÄËÏÖÜ")
+_SECTION_SEP_RE = re.compile(r"\s*[-–—/|·•]+\s*")
+
+
+def _clean_ocr_lyric_words(words: list[OcrWord]) -> list[OcrWord]:
+    """Strip stray OCR punctuation/edge artifacts without touching real lyric words."""
+
+    cleaned = [w for w in words if not _OCR_NOISE_TOKEN_RE.match(w.text)]
+    # Drop trailing single-letter OCR border artifacts (e.g. "... loco U" or "... loco - j").
+    while len(cleaned) >= 2 and len(cleaned[-1].text) == 1 and cleaned[-1].text.lower() not in {"a", "y", "o", "e", "i", "u"}:
+        cleaned.pop()
+    if len(cleaned) >= 2 and cleaned[-1].text in {"U", "I", "l"} and cleaned[-1].conf < 85.0:
+        cleaned.pop()
+    return cleaned or words
+
+
+def _is_compound_section_header(text: str) -> bool:
+    parts = [p.strip() for p in _SECTION_SEP_RE.split(text) if p.strip()]
+    if len(parts) < 2:
+        return False
+    return all(parse_section_header(part) is not None for part in parts)
 
 
 def _is_plausible_lyric_line(words: list[OcrWord]) -> bool:
@@ -232,9 +365,9 @@ def _is_plausible_lyric_line(words: list[OcrWord]) -> bool:
     text = " ".join(w.text for w in words).strip()
     if len(text) < 6:
         return False
-    if parse_section_header(text) is not None:
+    if parse_section_header(text) is not None or _is_compound_section_header(text):
         return False
-    if _WATERMARK_RE.search(text):
+    if _WATERMARK_RE.search(text) or _DIAGRAM_MUTE_PREFIX_RE.match(text):
         return False
 
     non_space = [ch for ch in text if not ch.isspace()]
@@ -278,10 +411,10 @@ def _is_plausible_lyric_line(words: list[OcrWord]) -> bool:
     return False
 
 
-def analyze_ocr_tsv(tsv_text: str, timestamp: float) -> FrameObservation:
-    """Turn a single frame's TSV OCR output into chords and/or paired chord-lyric lines."""
+def analyze_ocr_words(words: list[OcrWord], timestamp: float) -> FrameObservation:
+    """Turn a list of positioned :class:`OcrWord` boxes into chords and/or paired chord-lyric lines."""
 
-    words = parse_ocr_tsv(tsv_text)
+    words = _strip_vertical_string_labels(words)
     groups = _cluster_visual_lines(words)
     raw_lines = tuple(" ".join(w.text for w in g) for g in groups)
 
@@ -299,9 +432,19 @@ def analyze_ocr_tsv(tsv_text: str, timestamp: float) -> FrameObservation:
                 l_top = min(w.top for w in next_group)
                 avg_h = max(10.0, sum(w.height for w in next_group) / len(next_group))
                 if _is_plausible_lyric_line(next_group) and 0 <= (l_top - c_bottom) <= avg_h * 3.0:
-                    paired_lines.append(_pair_ocr_chord_and_lyric_line(chord_group, next_group, timestamp))
-                    idx += 2
-                    continue
+                    clean_lyrics = _clean_ocr_lyric_words(next_group)
+                    l_left = min(w.left for w in clean_lyrics)
+                    l_right = max(w.right for w in clean_lyrics)
+                    h_margin = max(120.0, avg_h * 5.0)
+                    aligned_chords = [
+                        (ch, cw)
+                        for ch, cw in chord_group
+                        if (l_left - h_margin) <= cw.left <= (l_right + h_margin)
+                    ]
+                    if aligned_chords:
+                        paired_lines.append(_pair_ocr_chord_and_lyric_line(aligned_chords, clean_lyrics, timestamp))
+                        idx += 2
+                        continue
             standalone_chords.extend(ch for ch, _ in chord_group)
         idx += 1
 
@@ -313,9 +456,60 @@ def analyze_ocr_tsv(tsv_text: str, timestamp: float) -> FrameObservation:
     )
 
 
-def _read_pgm_pixels(path: Path) -> bytes:
-    data = path.read_bytes()
-    # Binary PGM (P5): magic, width, height, maxval separated by whitespace/comments.
+def analyze_ocr_tsv(tsv_text: str, timestamp: float) -> FrameObservation:
+    """Turn a single frame's TSV OCR output into chords and/or paired chord-lyric lines."""
+
+    return analyze_ocr_words(parse_ocr_tsv(tsv_text), timestamp)
+
+
+def _rapidocr_results_to_words(detections) -> list[OcrWord]:
+    """Convert RapidOCR polygon detections ``[(box, text, score), ...]`` into :class:`OcrWord`s."""
+
+    words: list[OcrWord] = []
+    if not detections:
+        return words
+    for item in detections:
+        if len(item) < 3:
+            continue
+        box, raw_text, score = item[0], str(item[1]).strip(), float(item[2])
+        if not raw_text:
+            continue
+        conf = score * 100.0 if score <= 1.0 else score
+        xs = [float(pt[0]) for pt in box]
+        ys = [float(pt[1]) for pt in box]
+        left = int(round(min(xs)))
+        top = int(round(min(ys)))
+        width = max(1, int(round(max(xs) - min(xs))))
+        height = max(1, int(round(max(ys) - min(ys))))
+        tokens = raw_text.split()
+        if len(tokens) == 1:
+            is_ch = _clean_ocr_chord(tokens[0]) is not None
+            if conf >= (35.0 if is_ch else 50.0):
+                words.append(OcrWord(text=tokens[0], left=left, top=top, width=width, height=height, conf=conf))
+            continue
+        # Distribute multi-word RapidOCR line box proportionally across its tokens using ARIAL metrics.
+        em_total = max(1e-6, ARIAL.prefix_width(raw_text))
+        cursor = 0
+        for tok in tokens:
+            pos = raw_text.find(tok, cursor)
+            if pos < 0:
+                continue
+            cursor = pos + len(tok)
+            is_ch = _clean_ocr_chord(tok) is not None
+            if conf < (35.0 if is_ch else 50.0):
+                continue
+            x0 = left + int(round((ARIAL.prefix_width(raw_text[:pos]) / em_total) * width))
+            x1 = left + int(round((ARIAL.prefix_width(raw_text[:cursor]) / em_total) * width))
+            words.append(OcrWord(text=tok, left=x0, top=top, width=max(1, x1 - x0), height=height, conf=conf))
+    return words
+
+
+_PGM_INVERT_TABLE = bytes(255 - i for i in range(256))
+
+
+def _split_pgm(data: bytes) -> tuple[bytes, bytes]:
+    """Split a binary PGM (P5) buffer into ``(header_bytes, pixel_bytes)``."""
+
     pos = 0
     tokens = 0
     while tokens < 4 and pos < len(data):
@@ -330,7 +524,100 @@ def _read_pgm_pixels(path: Path) -> bytes:
         tokens += 1
     if pos < len(data) and data[pos] in b" \t\r\n":
         pos += 1
-    return data[pos:]
+    return data[:pos], data[pos:]
+
+
+def _read_pgm_pixels(path: Path) -> bytes:
+    _, pixels = _split_pgm(path.read_bytes())
+    return pixels
+
+
+def _invert_pgm_file(src: Path, dst: Path) -> Path:
+    header, pixels = _split_pgm(src.read_bytes())
+    dst.write_bytes(header + pixels.translate(_PGM_INVERT_TABLE))
+    return dst
+
+
+def _enhance_pgm_contrast(pixels: bytes, *, invert: bool = False) -> bytes:
+    """Apply percentile contrast stretching on low-contrast grayscale frames (pure stdlib LUT)."""
+
+    if not pixels:
+        return pixels
+    if invert:
+        pixels = pixels.translate(_PGM_INVERT_TABLE)
+    # Build 256-bin histogram quickly on a strided sample (~16k pixels max).
+    step = max(1, len(pixels) // 16384)
+    sample = pixels[::step]
+    hist = [0] * 256
+    for b in sample:
+        hist[b] += 1
+    total = len(sample)
+    lo_target = max(1, int(total * 0.02))
+    hi_target = max(1, int(total * 0.98))
+    acc = 0
+    p_lo = 0
+    for v, c in enumerate(hist):
+        acc += c
+        if acc >= lo_target:
+            p_lo = v
+            break
+    acc = 0
+    p_hi = 255
+    for v, c in enumerate(hist):
+        acc += c
+        if acc >= hi_target:
+            p_hi = v
+            break
+    span = p_hi - p_lo
+    # Only stretch when the image actually suffers from compressed contrast (span < 185).
+    if span < 12 or span >= 185:
+        return pixels
+    lut = bytes(
+        0 if v <= p_lo else (255 if v >= p_hi else int(round((v - p_lo) * 255.0 / span)))
+        for v in range(256)
+    )
+    return pixels.translate(lut)
+
+
+def _prepare_pgm_for_ocr(src: Path, dst: Path, *, invert: bool = False) -> Path:
+    header, pixels = _split_pgm(src.read_bytes())
+    enhanced = _enhance_pgm_contrast(pixels, invert=invert)
+    if not invert and enhanced is pixels:
+        return src
+    dst.write_bytes(header + enhanced)
+    return dst
+
+
+_RAPIDOCR_ENGINE = None
+
+
+def _get_rapidocr_engine():
+    global _RAPIDOCR_ENGINE
+    if _RAPIDOCR_ENGINE is None:
+        from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
+
+        _RAPIDOCR_ENGINE = RapidOCR()
+    return _RAPIDOCR_ENGINE
+
+
+def _resolve_ocr_engine(requested: str) -> str | None:
+    req = (requested or "auto").strip().lower()
+    has_tess = tool_path("tesseract") is not None
+    has_rapid = False
+    try:
+        __import__("rapidocr_onnxruntime")
+        has_rapid = True
+    except ImportError:
+        has_rapid = False
+
+    if req == "rapidocr":
+        return "rapidocr" if has_rapid else ("tesseract" if has_tess else None)
+    if req == "tesseract":
+        return "tesseract" if has_tess else ("rapidocr" if has_rapid else None)
+    # "auto": prefer RapidOCR neural detector when installed, else Tesseract.
+    if has_rapid:
+        return "rapidocr"
+    return "tesseract" if has_tess else None
 
 
 def _frame_changed(prev_pixels: bytes | None, cur_pixels: bytes, threshold: float = 1.8) -> bool:
@@ -373,19 +660,60 @@ def _parse_crop_spec(crop: str | None) -> str | None:
     return None
 
 
+def _ocr_single_frame(
+    frame_file: Path,
+    timestamp: float,
+    is_dark: bool,
+    tess_lang: str,
+    inv_dir: Path,
+    *,
+    engine: str = "tesseract",
+) -> FrameObservation:
+    if engine == "rapidocr":
+        ocr = _get_rapidocr_engine()
+        target_img = _prepare_pgm_for_ocr(frame_file, inv_dir / f"prep_{frame_file.name}", invert=is_dark)
+        detections, _ = ocr(str(target_img))
+        obs = analyze_ocr_words(_rapidocr_results_to_words(detections), timestamp)
+        if not obs.chords and not obs.paired_lines and is_dark:
+            det2, _ = ocr(str(frame_file))
+            obs = analyze_ocr_words(_rapidocr_results_to_words(det2), timestamp)
+        return obs
+
+    target_img = _prepare_pgm_for_ocr(frame_file, inv_dir / f"prep_{frame_file.name}", invert=is_dark)
+    res = run_tool(
+        ["tesseract", str(target_img), "stdout", "-l", tess_lang, "--psm", "6", "tsv"],
+        timeout=60,
+        check=False,
+    )
+    obs = analyze_ocr_tsv(res.stdout, timestamp) if res.returncode == 0 else FrameObservation(timestamp, (), (), ())
+    # If the inverted dark pass found nothing, fall back to normal polarity.
+    if not obs.chords and not obs.paired_lines and target_img != frame_file:
+        res2 = run_tool(
+            ["tesseract", str(frame_file), "stdout", "-l", tess_lang, "--psm", "6", "tsv"],
+            timeout=60,
+            check=False,
+        )
+        if res2.returncode == 0:
+            obs = analyze_ocr_tsv(res2.stdout, timestamp)
+    return obs
+
+
 def extract_video_overlay(
     video_path: Path,
     *,
     interval: float = 2.0,
     language: str = "es",
-    max_frames: int = 300,
+    max_frames: int = 900,
     crop: str | None = None,
+    ocr_engine: str = "auto",
 ) -> tuple[list[FrameObservation], list[IngestIssue]]:
-    """Sample frames from a local video, deduplicate static screens, and run TSV OCR.
+    """Sample frames from a local video in 2 passes: deduplicate thumbnails first, then parallel OCR.
 
-    Automatically upscales low-res video frames (2x) and negates dark-background
-    frames (white text on dark video -> black text on light background) so
-    Tesseract achieves dramatically higher accuracy on real YouTube overlays.
+    Pass 1 extracts lightweight 64x36 grayscale PGM thumbnails and identifies
+    only frames where screen content changed. Pass 2 extracts only those
+    changed frames at 2x lanczos grayscale PGM, applies adaptive contrast
+    enhancement + dark-frame inversion, and runs RapidOCR (if installed) or
+    Tesseract concurrently across CPU workers.
     """
 
     issues: list[IngestIssue] = []
@@ -398,12 +726,13 @@ def extract_video_overlay(
                 video_path.name,
             )
         ]
-    if tool_path("tesseract") is None:
+    active_engine = _resolve_ocr_engine(ocr_engine)
+    if active_engine is None:
         return [], [
             IngestIssue(
                 "warning",
                 "video-ocr-missing-tesseract",
-                "falta 'tesseract' para leer acordes/letra en pantalla (OCR).",
+                "falta motor OCR local ('tesseract' o 'rapidocr-onnxruntime') para leer acordes/letra en pantalla.",
                 video_path.name,
             )
         ]
@@ -424,8 +753,7 @@ def extract_video_overlay(
         thumbs_dir.mkdir()
 
         crop_prefix = f"{crop_filter}," if crop_filter else ""
-        # Single ffmpeg pass: upscaled grayscale PNGs, inverted high-contrast PNGs
-        # (for white-on-dark overlays), and 64x36 grayscale PGM thumbnails for change detection.
+        # Pass 1: tiny 64x36 grayscale PGM thumbnails only (fast, minimal disk I/O).
         run_tool(
             [
                 "ffmpeg",
@@ -434,68 +762,176 @@ def extract_video_overlay(
                 "-i",
                 str(video_path),
                 "-vf",
-                f"fps={fps:.4f},{crop_prefix}scale=iw*2:ih*2:flags=lanczos,format=gray",
-                "-frames:v",
-                str(max_frames),
-                str(frames_dir / "frame_%05d.png"),
-                "-vf",
-                f"fps={fps:.4f},{crop_prefix}scale=iw*2:ih*2:flags=lanczos,format=gray,negate",
-                "-frames:v",
-                str(max_frames),
-                str(inv_dir / "inv_%05d.png"),
-                "-vf",
                 f"fps={fps:.4f},{crop_prefix}scale=64:36,format=gray",
                 "-frames:v",
-                str(max_frames),
+                str(max_frames + 1),
                 str(thumbs_dir / "thumb_%05d.pgm"),
             ],
-            timeout=600,
+            timeout=300,
         )
 
-        frame_files = sorted(frames_dir.glob("frame_*.png"))
-        inv_files = sorted(inv_dir.glob("inv_*.png"))
         thumb_files = sorted(thumbs_dir.glob("thumb_*.pgm"))
-        prev_pixels: bytes | None = None
-
-        for idx, frame_file in enumerate(frame_files):
-            timestamp = idx * interval
-            is_dark = False
-            if idx < len(thumb_files):
-                pixels = _read_pgm_pixels(thumb_files[idx])
-                if not _frame_changed(prev_pixels, pixels):
-                    continue
-                prev_pixels = pixels
-                is_dark = _is_dark_frame(pixels)
-
-            target_img = inv_files[idx] if (is_dark and idx < len(inv_files)) else frame_file
-            res = run_tool(
-                ["tesseract", str(target_img), "stdout", "-l", tess_lang, "--psm", "6", "tsv"],
-                timeout=60,
-                check=False,
-            )
-            obs = analyze_ocr_tsv(res.stdout, timestamp) if res.returncode == 0 else FrameObservation(timestamp, (), (), ())
-            # If the inverted dark pass found nothing, fall back to normal polarity.
-            if not obs.chords and not obs.paired_lines and target_img != frame_file:
-                res2 = run_tool(
-                    ["tesseract", str(frame_file), "stdout", "-l", tess_lang, "--psm", "6", "tsv"],
-                    timeout=60,
-                    check=False,
+        if len(thumb_files) > max_frames:
+            thumb_files = thumb_files[:max_frames]
+            issues.append(
+                IngestIssue(
+                    "warning",
+                    "video-ocr-truncated",
+                    f"OCR acotado a los primeros {max_frames} cuadros (~{int(max_frames * interval // 60)} min); "
+                    "aumentá --ocr-interval si el video es más largo.",
+                    video_path.name,
                 )
-                if res2.returncode == 0:
-                    obs = analyze_ocr_tsv(res2.stdout, timestamp)
-            if obs.chords or obs.paired_lines:
-                observations.append(obs)
+            )
+
+        changed: list[tuple[int, float, bool]] = []
+        prev_pixels: bytes | None = None
+        for idx, thumb in enumerate(thumb_files):
+            pixels = _read_pgm_pixels(thumb)
+            if not _frame_changed(prev_pixels, pixels):
+                continue
+            prev_pixels = pixels
+            changed.append((idx, idx * interval, _is_dark_frame(pixels)))
+
+        # Pass 2: extract ONLY the changed frames as uncompressed 2x grayscale PGMs.
+        ocr_jobs: list[tuple[Path, float, bool]] = []
+        batch_size = 80
+        for b_idx in range(0, len(changed), batch_size):
+            batch = changed[b_idx : b_idx + batch_size]
+            select_expr = "+".join(f"eq(n\\,{f_idx})" for f_idx, _, _ in batch)
+            batch_dir = frames_dir / f"b{b_idx:04d}"
+            batch_dir.mkdir()
+            run_tool(
+                [
+                    "ffmpeg",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(video_path),
+                    "-vf",
+                    f"fps={fps:.4f},select={select_expr},{crop_prefix}scale=iw*2:ih*2:flags=lanczos,format=gray",
+                    "-fps_mode",
+                    "passthrough",
+                    str(batch_dir / "sel_%05d.pgm"),
+                ],
+                timeout=600,
+            )
+            extracted = sorted(batch_dir.glob("sel_*.pgm"))
+            for frame_file, (_, ts, is_dark) in zip(extracted, batch):
+                ocr_jobs.append((frame_file, ts, is_dark))
+
+        if ocr_jobs:
+            max_workers = 1 if active_engine == "rapidocr" else max(1, min(4, os.cpu_count() or 2, len(ocr_jobs)))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = [
+                    pool.submit(
+                        _ocr_single_frame,
+                        frame_file,
+                        ts,
+                        is_dark,
+                        tess_lang,
+                        inv_dir,
+                        engine=active_engine,
+                    )
+                    for frame_file, ts, is_dark in ocr_jobs
+                ]
+                for fut in futures:
+                    obs = fut.result()
+                    if obs.chords or obs.paired_lines:
+                        observations.append(obs)
+            observations.sort(key=lambda o: o.timestamp)
 
     issues.append(
         IngestIssue(
             "warning",
             "video-ocr-draft",
-            f"OCR de overlay ejecutado sobre {len(observations)} cuadro(s) con acordes/letra detectados "
-            f"(intervalo {interval:.1f}s). Revisar timeline y alineación antes de publicar.",
+            f"OCR ({active_engine}) ejecutado sobre {len(observations)} cuadro(s) con acordes/letra detectados "
+            f"({len(changed)} cuadros distintos de {len(thumb_files)} muestreados, intervalo {interval:.1f}s). "
+            "Revisar timeline y alineación antes de publicar.",
             video_path.name,
         )
     )
     return observations, issues
+
+
+def _lines_are_ocr_duplicates(
+    prev_line: LineDraft,
+    cur_line: LineDraft,
+    *,
+    time_window_s: float = 18.0,
+) -> bool:
+    """Return True if two OCR paired lines represent the same on-screen lyric."""
+
+    prev_key = normalize_match_key(prev_line.text)
+    cur_key = normalize_match_key(cur_line.text)
+    if not prev_key or not cur_key:
+        return False
+    if prev_key == cur_key:
+        prev_chords = tuple(c.chord for c in prev_line.chords)
+        cur_chords = tuple(c.chord for c in cur_line.chords)
+        if prev_chords == cur_chords:
+            return True
+    if prev_line.timestamp is not None and cur_line.timestamp is not None:
+        if abs(cur_line.timestamp - prev_line.timestamp) > time_window_s:
+            return False
+    if prev_key == cur_key:
+        return True
+    shorter, longer = (prev_key, cur_key) if len(prev_key) <= len(cur_key) else (cur_key, prev_key)
+    if len(shorter) >= 6 and (longer.startswith(shorter) or shorter in longer):
+        return True
+    return difflib.SequenceMatcher(None, prev_key, cur_key).ratio() >= 0.82
+
+
+def _pick_better_ocr_line(existing: LineDraft, candidate: LineDraft) -> LineDraft:
+    """Keep the more complete OCR reading while preserving the earliest appearance timestamp."""
+
+    ex_key = normalize_match_key(existing.text)
+    cand_key = normalize_match_key(candidate.text)
+    ex_rank = (len(ex_key), len(existing.chords), len(existing.text))
+    cand_rank = (len(cand_key), len(candidate.chords), len(candidate.text))
+    chosen = candidate if cand_rank > ex_rank else existing
+    earliest_ts = existing.timestamp
+    if earliest_ts is None or (candidate.timestamp is not None and candidate.timestamp < earliest_ts):
+        earliest_ts = candidate.timestamp
+    if chosen.timestamp == earliest_ts:
+        return chosen
+    return LineDraft(
+        text=chosen.text,
+        chords=chosen.chords,
+        timestamp=earliest_ts,
+        source_line=chosen.source_line,
+    )
+
+
+def _merge_ocr_paired_lines(observations: list[FrameObservation]) -> list[LineDraft]:
+    """Apply temporal fuzzy consensus to collapse partial/jittery OCR duplicates."""
+
+    merged: list[LineDraft] = []
+    seen_exact: set[tuple[str, tuple[str, ...]]] = set()
+
+    for obs in observations:
+        for line in obs.paired_lines:
+            key = normalize_match_key(line.text)
+            sig = (key, tuple(c.chord for c in line.chords))
+
+            # First check recent window for partial/fuzzy OCR variants of the same line.
+            matched_idx: int | None = None
+            start_check = max(0, len(merged) - 4)
+            for idx in range(len(merged) - 1, start_check - 1, -1):
+                if _lines_are_ocr_duplicates(merged[idx], line):
+                    matched_idx = idx
+                    break
+
+            if matched_idx is not None:
+                merged[matched_idx] = _pick_better_ocr_line(merged[matched_idx], line)
+                updated = merged[matched_idx]
+                seen_exact.add((normalize_match_key(updated.text), tuple(c.chord for c in updated.chords)))
+                continue
+
+            if sig in seen_exact:
+                continue
+            seen_exact.add(sig)
+            merged.append(line)
+    return merged
 
 
 def _build_document_from_observations(
@@ -511,16 +947,10 @@ def _build_document_from_observations(
     """Deduplicate consecutive OCR observations, spoken tutorial analysis and acoustic estimates."""
 
     notes = list(extra_notes or [])
-    paired_lines: list[LineDraft] = []
-    seen_paired: set[tuple[str, tuple[str, ...]]] = set()
+    paired_lines = _merge_ocr_paired_lines(observations)
     timeline_chords: list[tuple[float, str]] = []
 
     for obs in observations:
-        for line in obs.paired_lines:
-            sig = (line.text.casefold(), tuple(c.chord for c in line.chords))
-            if sig not in seen_paired:
-                seen_paired.add(sig)
-                paired_lines.append(line)
         for chord in obs.chords:
             if not timeline_chords or timeline_chords[-1][1] != chord:
                 timeline_chords.append((obs.timestamp, chord))
@@ -609,22 +1039,50 @@ def _build_document_from_observations(
     )
 
 
+def _decode_video_audio_once(video_path: Path):
+    """Decode a video's audio track once into 16 kHz mono float32 samples if numpy is available."""
+
+    try:
+        import numpy  # noqa: F401
+    except ImportError:
+        return None, 0.0, False
+    samples, total_dur, truncated, err = decode_audio_to_float32_16k(video_path, max_duration_s=1800)
+    if err is not None:
+        return None, total_dur, truncated
+    return samples, total_dur, truncated
+
+
+def _select_preferred_vtt(vtt_files: list[Path], language: str) -> Path | None:
+    """Prefer the VTT file matching ``language`` (e.g. ``.es.vtt``) over auto-translated fallbacks."""
+
+    if not vtt_files:
+        return None
+    lang = language[:2].lower()
+    for f in vtt_files:
+        name = f.name.lower()
+        if f".{lang}." in name or name.endswith(f".{lang}.vtt") or f".{lang}-" in name:
+            return f
+    return vtt_files[0]
+
+
 def ingest_local_video(
     path: Path,
     *,
     video_ocr: bool = True,
     ocr_interval: float = 2.0,
     ocr_crop: str | None = None,
+    ocr_engine: str = "auto",
     language: str = "es",
     asr_fallback: bool = True,
     asr_timeout: int = 1800,
+    asr_model: str = "small",
     acoustic_fallback: bool = True,
 ) -> ExtractionResult:
     observations: list[FrameObservation] = []
     issues: list[IngestIssue] = []
     if video_ocr:
         observations, issues = extract_video_overlay(
-            path, interval=ocr_interval, language=language, crop=ocr_crop
+            path, interval=ocr_interval, language=language, crop=ocr_crop, ocr_engine=ocr_engine
         )
     else:
         issues.append(
@@ -638,16 +1096,31 @@ def ingest_local_video(
 
     # Spoken tutorial support: check companion .vtt or fall back to audio extraction + local ASR
     # whenever visual OCR found no paired overlay lines (or OCR was disabled for a spoken video).
+    no_paired_overlay = not observations or not any(o.paired_lines for o in observations)
     tutorial_info: TutorialAnalysis | None = None
     speech_spans: list[tuple[float, float]] = []
-    companion_vtt = sorted(path.parent.glob(f"{path.stem}*.vtt"))
-    if companion_vtt:
-        segments = parse_vtt_subtitles(companion_vtt[0].read_text(encoding="utf-8", errors="replace"))
+    companion_vtt = _select_preferred_vtt(sorted(path.parent.glob(f"{path.stem}*.vtt")), language)
+
+    # Decode audio once and share across ASR, acoustic chords and pitch voicings.
+    decoded_samples = None
+    total_dur = 0.0
+    was_truncated = False
+    if no_paired_overlay and (acoustic_fallback or (asr_fallback and companion_vtt is None)):
+        decoded_samples, total_dur, was_truncated = _decode_video_audio_once(path)
+
+    if companion_vtt is not None:
+        segments = parse_vtt_subtitles(companion_vtt.read_text(encoding="utf-8", errors="replace"))
         if segments:
             speech_spans = [(s.start, s.end) for s in segments]
             tutorial_info = parse_tutorial_transcript(segments)
-    elif asr_fallback and (not observations or not any(o.paired_lines for o in observations)):
-        segments, asr_issues = transcribe_media(path, language=language, timeout=asr_timeout)
+    elif asr_fallback and no_paired_overlay:
+        segments, asr_issues = transcribe_media(
+            path,
+            language=language,
+            timeout=asr_timeout,
+            model_size=asr_model,
+            predecoded_samples=decoded_samples if (decoded_samples is not None and not was_truncated) else None,
+        )
         issues.extend(asr_issues)
         if segments:
             speech_spans = [(s.start, s.end) for s in segments]
@@ -656,12 +1129,26 @@ def ingest_local_video(
     # Acoustic chord & key corroboration when no clean visual overlay was found.
     acoustic: AcousticAnalysis | None = None
     spoken_voicing_notes: list[str] = []
-    if acoustic_fallback and (not observations or not any(o.paired_lines for o in observations)):
-        acoustic = analyze_audio_file(path, speech_intervals=speech_spans)
+    if acoustic_fallback and no_paired_overlay:
+        acoustic = analyze_audio_file(
+            path,
+            speech_intervals=speech_spans,
+            samples=decoded_samples,
+            total_duration_s=total_dur,
+            truncated=was_truncated,
+        )
         if acoustic is not None and acoustic.warning:
             issues.append(IngestIssue("warning", "audio-acoustic-note", acoustic.warning, path.name))
         if tutorial_info is not None and tutorial_info.chords:
-            spoken_voicing_notes = estimate_voicings_for_spoken_chords(path, tutorial_info.chords)
+            spoken_voicing_notes = estimate_voicings_for_spoken_chords(
+                path,
+                tutorial_info.chords,
+                samples=decoded_samples,
+                tuning_cents=acoustic.tuning_offset_cents if acoustic is not None else 0.0,
+                speech_intervals=speech_spans,
+                acoustic=acoustic,
+                capo=tutorial_info.capo or 0,
+            )
 
     fallback_title = path.stem.replace("_", " ").replace("+", " ").strip()
     doc = _build_document_from_observations(
@@ -672,6 +1159,29 @@ def ingest_local_video(
         acoustic=acoustic,
     )
     adapter = "video-spoken" if (not observations and (tutorial_info is not None or acoustic is not None)) else "video-overlay"
+    if (adapter == "video-spoken" or tutorial_info is not None or (acoustic is not None and acoustic.segments)) and not any(
+        i.code == "video-spoken-draft" for i in issues
+    ):
+        issues.append(
+            IngestIssue(
+                "warning",
+                "video-spoken-draft",
+                "Borrador extraído desde audio/subtítulos/análisis acústico del video. "
+                "Revisar acordes, cejilla y tonalidad antes de publicar.",
+                path.name,
+            )
+        )
+    elif adapter == "video-overlay" and video_ocr and not any(
+        i.code in {"video-ocr-draft", "video-ocr-missing-ffmpeg", "video-ocr-missing-tesseract"} for i in issues
+    ):
+        issues.append(
+            IngestIssue(
+                "warning",
+                "video-ocr-draft",
+                "Borrador extraído por OCR de video. Revisar timeline y alineación antes de publicar.",
+                path.name,
+            )
+        )
     return ExtractionResult(
         adapter=adapter,
         document=doc,
@@ -690,10 +1200,12 @@ def download_and_ingest_youtube(
     video_ocr: bool = True,
     ocr_interval: float = 2.0,
     ocr_crop: str | None = None,
+    ocr_engine: str = "auto",
     language: str = "es",
     timeout: int = 900,
     asr_fallback: bool = True,
     asr_timeout: int = 1800,
+    asr_model: str = "small",
 ) -> tuple[Path, str, ExtractionResult]:
     """Download a YouTube video + metadata/captions into ``sources_dir`` and extract overlay/transcript."""
 
@@ -794,12 +1306,13 @@ def download_and_ingest_youtube(
         except IngestError:
             pass
 
-    # 3. Parse VTT subtitles if yt-dlp retrieved any (great for spoken tutorials!).
+    # 3. Parse VTT subtitles if yt-dlp retrieved any, prioritizing the requested language.
     vtt_files = sorted(sources_dir.glob(f"{base_id}*.vtt"))
+    preferred_vtt = _select_preferred_vtt(vtt_files, language)
     tutorial_info: TutorialAnalysis | None = None
     speech_spans: list[tuple[float, float]] = []
-    if vtt_files:
-        segments = parse_vtt_subtitles(vtt_files[0].read_text(encoding="utf-8", errors="replace"))
+    if preferred_vtt is not None:
+        segments = parse_vtt_subtitles(preferred_vtt.read_text(encoding="utf-8", errors="replace"))
         if segments:
             speech_spans = [(s.start, s.end) for s in segments]
             tutorial_info = parse_tutorial_transcript(segments)
@@ -808,7 +1321,7 @@ def download_and_ingest_youtube(
     observations: list[FrameObservation] = []
     if video_file is not None and video_ocr:
         observations, ocr_issues = extract_video_overlay(
-            video_file, interval=ocr_interval, language=language, crop=ocr_crop
+            video_file, interval=ocr_interval, language=language, crop=ocr_crop, ocr_engine=ocr_engine
         )
         issues.extend(ocr_issues)
     elif not video_ocr:
@@ -816,25 +1329,50 @@ def download_and_ingest_youtube(
             IngestIssue("warning", "video-ocr-skipped", "OCR de video omitido (--no-ocr).", base_id)
         )
 
-    # 5. Spoken-video fallback: when there are no VTT captions AND visual OCR found
-    # no chord/lyric overlay (or --no-ocr was used for a spoken tutorial), extract
-    # the audio track with ffmpeg and run local ASR automatically.
+    # 5. Spoken-video fallback & 6. Acoustic pitch/chord corroboration (single audio decode).
     no_paired_overlay = not observations or not any(o.paired_lines for o in observations)
+    decoded_samples = None
+    total_dur = 0.0
+    was_truncated = False
+    if video_file is not None and no_paired_overlay:
+        decoded_samples, total_dur, was_truncated = _decode_video_audio_once(video_file)
+
     if tutorial_info is None and asr_fallback and video_file is not None and no_paired_overlay:
-        segments, asr_issues = transcribe_media(video_file, language=language, timeout=asr_timeout)
+        segments, asr_issues = transcribe_media(
+            video_file,
+            language=language,
+            timeout=asr_timeout,
+            model_size=asr_model,
+            predecoded_samples=decoded_samples if (decoded_samples is not None and not was_truncated) else None,
+        )
         issues.extend(asr_issues)
         if segments:
             speech_spans = [(s.start, s.end) for s in segments]
             tutorial_info = parse_tutorial_transcript(segments)
 
-    # 6. Acoustic pitch/chord corroboration when visual overlay is absent.
     acoustic: AcousticAnalysis | None = None
     if video_file is not None and no_paired_overlay:
-        acoustic = analyze_audio_file(video_file, speech_intervals=speech_spans)
+        acoustic = analyze_audio_file(
+            video_file,
+            speech_intervals=speech_spans,
+            samples=decoded_samples,
+            total_duration_s=total_dur,
+            truncated=was_truncated,
+        )
         if acoustic is not None and acoustic.warning:
             issues.append(IngestIssue("warning", "audio-acoustic-note", acoustic.warning, base_id))
         if tutorial_info is not None and tutorial_info.chords:
-            notes.extend(estimate_voicings_for_spoken_chords(video_file, tutorial_info.chords))
+            notes.extend(
+                estimate_voicings_for_spoken_chords(
+                    video_file,
+                    tutorial_info.chords,
+                    samples=decoded_samples,
+                    tuning_cents=acoustic.tuning_offset_cents if acoustic is not None else 0.0,
+                    speech_intervals=speech_spans,
+                    acoustic=acoustic,
+                    capo=tutorial_info.capo or 0,
+                )
+            )
 
     doc = _build_document_from_observations(
         observations,
@@ -846,6 +1384,29 @@ def download_and_ingest_youtube(
         acoustic=acoustic,
     )
     adapter = "youtube-spoken" if (not observations and (tutorial_info is not None or acoustic is not None)) else "youtube-video"
+    if (adapter == "youtube-spoken" or tutorial_info is not None or (acoustic is not None and acoustic.segments)) and not any(
+        i.code == "video-spoken-draft" for i in issues
+    ):
+        issues.append(
+            IngestIssue(
+                "warning",
+                "video-spoken-draft",
+                "Borrador extraído desde audio/subtítulos/análisis acústico del video de YouTube. "
+                "Revisar acordes, cejilla y tonalidad antes de publicar.",
+                base_id,
+            )
+        )
+    elif adapter == "youtube-video" and video_ocr and video_file is not None and not any(
+        i.code in {"video-ocr-draft", "video-ocr-missing-ffmpeg", "video-ocr-missing-tesseract"} for i in issues
+    ):
+        issues.append(
+            IngestIssue(
+                "warning",
+                "video-ocr-draft",
+                "Borrador extraído por OCR de video de YouTube. Revisar timeline y alineación antes de publicar.",
+                base_id,
+            )
+        )
     saved_path = video_file or meta_path
     return saved_path, "video-youtube", ExtractionResult(
         adapter=adapter,

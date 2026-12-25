@@ -38,6 +38,7 @@ from .contract import (
     utc_now,
 )
 from .docx_in import ingest_docx_file
+from .gp_in import ingest_gp_file
 from .pdf_in import ingest_pdf_file
 from .reconcile import ReconciledDraft, reconcile_extractions
 from .tools import tool_path
@@ -49,6 +50,7 @@ _MARKDOWN_EXTS = {".md", ".markdown"}
 _TEXT_EXTS = {".txt", ".text", ".tab"}
 _DOCX_EXTS = {".docx"}
 _PDF_EXTS = {".pdf"}
+_GP_EXTS = {".gp", ".gp7", ".gp8", ".gpif"}
 _HTML_EXTS = {".html", ".htm"}
 _VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi"}
 _AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".opus"}
@@ -86,6 +88,8 @@ def classify_input(raw_input: str) -> str:
         return "docx"
     if suffix in _PDF_EXTS:
         return "pdf"
+    if suffix in _GP_EXTS:
+        return "guitar-pro"
     if suffix in _HTML_EXTS:
         return "html"
     if suffix in _VIDEO_EXTS:
@@ -165,9 +169,11 @@ def _ingest_single(
             video_ocr=options.video_ocr,
             ocr_interval=options.ocr_interval,
             ocr_crop=options.ocr_crop,
+            ocr_engine=options.ocr_engine,
             language=options.language,
             timeout=options.youtube_timeout,
             asr_timeout=options.asr_timeout,
+            asr_model=options.asr_model,
         )
     elif category in {"google-doc", "web"}:
         source_id = _unique_source_id("gdoc" if category == "google-doc" else "web", used_ids)
@@ -195,6 +201,9 @@ def _ingest_single(
         elif category == "pdf":
             kind = "pdf"
             result = ingest_pdf_file(saved_path, layout=options.layout, language=options.language)
+        elif category == "guitar-pro":
+            kind = "guitar-pro"
+            result = ingest_gp_file(saved_path)
         elif category == "html":
             kind = "web"
             raw_html = saved_path.read_text(encoding="utf-8", errors="replace")
@@ -206,8 +215,10 @@ def _ingest_single(
                 video_ocr=options.video_ocr,
                 ocr_interval=options.ocr_interval,
                 ocr_crop=options.ocr_crop,
+                ocr_engine=options.ocr_engine,
                 language=options.language,
                 asr_timeout=options.asr_timeout,
+                asr_model=options.asr_model,
             )
         elif category == "audio":
             kind = "audio"
@@ -215,6 +226,7 @@ def _ingest_single(
                 saved_path,
                 language=options.language,
                 asr_timeout=options.asr_timeout,
+                asr_model=options.asr_model,
             )
         else:
             kind = "text"
@@ -447,4 +459,9 @@ def doctor_status() -> list[tuple[str, str, str]]:
         rows.append(("faster-whisper", "instalado (Python)", "transcripción ASR local rápida"))
     except ImportError:
         rows.append(("faster-whisper", "FALTA (opcional)", "transcripción ASR local rápida"))
+    try:
+        __import__("rapidocr_onnxruntime")
+        rows.append(("rapidocr", "instalado (Python)", "OCR neuronal local para overlays de video"))
+    except ImportError:
+        rows.append(("rapidocr", "FALTA (opcional)", "OCR neuronal local para overlays de video"))
     return rows

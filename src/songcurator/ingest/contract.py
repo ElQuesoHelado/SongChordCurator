@@ -139,8 +139,10 @@ class IngestOptions:
     video_ocr: bool = True
     ocr_interval: float = 2.0
     ocr_crop: str | None = None
+    ocr_engine: str = "auto"
     youtube_timeout: int = 900
     asr_timeout: int = 1800
+    asr_model: str = "small"
 
 
 def utc_now() -> str:
@@ -176,6 +178,19 @@ def sha256_file(path: Path) -> str:
 
 def normalize_text(text: str) -> str:
     return " ".join(unicodedata.normalize("NFC", text).split()).casefold()
+
+
+def normalize_match_key(text: str) -> str:
+    """Accent- and punctuation-insensitive key for cross-source line matching.
+
+    Used only when aligning/comparing separate sources (reconcile/review/OCR
+    consensus), never to alter canonical lyrics or weaken strict alignment.
+    """
+
+    decomposed = unicodedata.normalize("NFKD", text)
+    no_marks = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    cleaned = re.sub(r"[^\w\s]", " ", no_marks.casefold())
+    return " ".join(cleaned.split())
 
 
 def chord_placement_to_dict(placement: ChordPlacement) -> dict[str, Any]:

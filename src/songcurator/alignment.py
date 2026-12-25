@@ -29,7 +29,11 @@ from .validate import Issue
 
 _TOKEN_RE = re.compile(r"\S+")
 _CHORDPRO_EXTS = {".cho", ".chopro", ".crd", ".chordpro"}
-_BINARY_MEDIA_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".opus"}
+_BINARY_MEDIA_EXTS = {
+    ".mp4", ".mkv", ".webm", ".mov", ".avi",
+    ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".opus",
+    ".gp", ".gp7", ".gp8", ".gpif",
+}
 _STRICT_CODES = {
     "source-missing",
     "source-parse-warning",
@@ -196,7 +200,11 @@ def _load_source_blocks(song_dir: Path, source: Source) -> tuple[list[ParsedBloc
 
     # Companion extracted JSON evidence (e.g. from video OCR, PDF or web ingest).
     extracted_json = song_dir / "extracted" / f"{source.id}.json"
-    if kind in {"video", "video-youtube", "audio", "pdf", "web"} or suffix in _BINARY_MEDIA_EXTS or suffix == ".pdf":
+    if (
+        kind in {"video", "video-youtube", "audio", "pdf", "web", "guitar-pro"}
+        or suffix in _BINARY_MEDIA_EXTS
+        or suffix == ".pdf"
+    ):
         if extracted_json.is_file():
             try:
                 return _blocks_from_extracted_json(extracted_json), issues

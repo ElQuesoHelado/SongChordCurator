@@ -11,15 +11,22 @@ Supports:
 
 from __future__ import annotations
 
+import html
 import json
 import re
 import tempfile
 import wave
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from ..sheet import ChordPlacement, is_chord
-from .audio_chords import AcousticAnalysis, analyze_audio_file, estimate_voicings_for_spoken_chords
+from .audio_chords import (
+    AcousticAnalysis,
+    analyze_audio_file,
+    decode_audio_to_float32_16k,
+    estimate_voicings_for_spoken_chords,
+)
 from .contract import (
     ExtractedDocument,
     ExtractionResult,
@@ -65,17 +72,41 @@ _SPOKEN_ES_BARE_LIST_RE = re.compile(
     re.IGNORECASE,
 )
 _SPOKEN_EN_CHORD_RE = re.compile(
-    r"\b([A-G])\s*(sharp|flat)?\s*(minor\s*seven(?:th)?|minor\s*7|minor|major\s*seven(?:th)?|major\s*7|major|seven(?:th)?|power\s*chord|five|5|diminished|augmented|sus\s*[24]|add\s*9)"
+    r"\b([A-G])\s*(sharp|flat)?\s*(minor\s*seven(?:th)?|minor\s*7|minor|major\s*seven(?:th)?|major\s*7|major|seven(?:th)?\s*sus\s*[24]|seven(?:th)?|power\s*chord|five|5|diminished|augmented|sus\s*[24]|add\s*9)"
     r"(?:\s+(?:over|slash)\s+([A-G])\s*(sharp|flat)?)?\b",
     re.IGNORECASE,
 )
-_STRING_CONTEXT_RE = re.compile(r"\b(?:cuerda|sexta|cuarta|tercera|segunda|primera)\b", re.IGNORECASE)
+# Explicit English context cues for bare major chords (e.g. "back to G", "go to D", "a C chord", "we have C D").
+# Case-sensitive on the chord letter so lowercase English "a" (article) never false-triggers.
+_SPOKEN_EN_CONTEXT_RE = re.compile(
+    r"(?:(?:\b(?:go|back|move|switch|change|down|up)\s+to\s+(?:a\s+|the\s+)?|\b(?:play|strum|hit|on|have|the)\s+(?:a\s+)?)([A-G])(?:\s*(sharp|flat))?(?=\s*(?:[,.;!?]|$|\band\b|\bthen\b|\bchord\b|\bshape\b|\bfor\b|\bto\b|\b[A-G]\b))"
+    r"|\b(?:a|an|the)\s+([A-G])(?:\s*(sharp|flat))?\s+(?:chord|shape)\b)"
+)
+_STRING_CONTEXT_RE = re.compile(
+    r"\b(?:cuerda|sexta|cuarta|tercera|segunda|primera|al\s+aire|bajo|bord[oó]n|arpegio|pulgar|hacia\s+(?:abajo|arriba))\b",
+    re.IGNORECASE,
+)
+_STRING_PREP_BEFORE_LA_QUINTA_RE = re.compile(
+    r"\b(?:desde|en|de|con|a|hasta|por|sobre|tocar|tocamos|bajamos|subimos|pulsamos|rasgueamos)\s+$",
+    re.IGNORECASE,
+)
+# Explicit inline chord symbols that ASR engines (Whisper) sometimes emit directly (e.g. "Em7", "F#m", "A5", "B7").
+# Case-sensitive and requires an accidental or quality/digit so plain words ("A", "I am") never false-trigger.
+_SPOKEN_INLINE_SYMBOL_RE = re.compile(
+    r"(?<![A-Za-z0-9#])([A-G](?:(?:#|b)(?:maj7|m7|m|7|5|dim|aug|sus[24]|add9)?|(?:maj7|m7|m|7|5|dim|aug|sus[24]|add9))(?:/[A-G][#b]?)?)(?![A-Za-z0-9#])"
+)
 _VOICING_CUE_RE = re.compile(
     r"\b(?:dedo\s+\d|traste\s+\d|(?:primera|segunda|tercera|cuarta|quinta|sexta|\d+[aª]?)\s+cuerda|fret\s+\d|string\s+\d)\b",
     re.IGNORECASE,
 )
+_ORDINAL_PATTERN = (
+    r"\d+|primer[oa]?|segund[oa]|tercer[oa]?|cuart[oa]|quint[oa]|sext[oa]|s[eé]ptim[oa]|octav[oa]"
+    r"|first|second|third|fourth|fifth|sixth|seventh"
+)
 _CAPO_SPOKEN_RE = re.compile(
-    r"\b(?:cejilla|capo|capotraste)\s+(?:en\s+|on\s+)?(?:el\s+|the\s+)?(?:traste\s+|fret\s+)?(\d+|primer[oa]?|segund[oa]|tercer[oa]?|cuart[oa]|quint[oa]|first|second|third|fourth|fifth)\b",
+    rf"\b(?:(?:cejilla|capo|capotraste)\s+(?:en\s+|on\s+)?(?:el\s+|the\s+)?(?:traste\s+|fret\s+)?({_ORDINAL_PATTERN})"
+    rf"|transport(?:o|[oó]|e|amos|ado|ar)\s+(?:en\s+|al\s+|el\s+)?(?:el\s+)?(?:traste\s+)?({_ORDINAL_PATTERN})\s*(?:traste)?"
+    rf"|(?:en\s+el\s+)?({_ORDINAL_PATTERN})\s+traste\s+(?:con\s+)?(?:cejilla|capo|transporte))\b",
     re.IGNORECASE,
 )
 _ORDINAL_MAP = {
@@ -96,6 +127,28 @@ _ORDINAL_MAP = {
     "quinto": 5,
     "quinta": 5,
     "fifth": 5,
+    "sexto": 6,
+    "sexta": 6,
+    "sixth": 6,
+    "séptimo": 7,
+    "septimo": 7,
+    "séptima": 7,
+    "septima": 7,
+    "seventh": 7,
+    "octavo": 8,
+    "octava": 8,
+}
+_WHISPER_MODEL_CACHE: dict[tuple[str, str, str], Any] = {}
+_MUSICAL_ASR_PROMPTS = {
+    "es": (
+        "Tutorial de guitarra en español. Acordes: Do mayor, Re mayor, Mi menor, Fa sostenido menor, "
+        "Sol mayor, La menor, Si séptima, cejilla, capotraste, traste, rasgueo, arpegio, punteo, "
+        "estrofa, estribillo, puente."
+    ),
+    "en": (
+        "Guitar lesson and chord tutorial. Chords: A minor, E minor, C major, G major, D7, F#m, B7, "
+        "power chord A5, G5, D5, capo, fret, standard tuning, D standard, verse, chorus, bridge, solo."
+    ),
 }
 _TIME_SPOKEN_RE = re.compile(
     r"\b(3/4|4/4|6/8|2/4|tres\s+cuartos|cuatro\s+cuartos|seis\s+octavos|three\s+four|four\s+four)\b",
@@ -143,10 +196,31 @@ def _parse_vtt_ts(hours: str | None, minutes: str, seconds: str, millis: str) ->
     return h * 3600 + int(minutes) * 60 + int(seconds) + int(millis) / 1000.0
 
 
+def _strip_word_overlap(prev_text: str, new_text: str) -> str:
+    """Remove any suffix-prefix word overlap (len >= 2) from ``new_text``."""
+
+    prev_words = prev_text.split()
+    new_words = new_text.split()
+    if len(prev_words) < 2 or len(new_words) < 2:
+        return new_text
+    prev_low = [w.casefold() for w in prev_words]
+    new_low = [w.casefold() for w in new_words]
+    max_k = min(len(prev_low), len(new_low))
+    for k in range(max_k, 1, -1):
+        if prev_low[-k:] == new_low[:k]:
+            return " ".join(new_words[k:]).strip()
+    return new_text
+
+
 def parse_vtt_subtitles(vtt_text: str) -> list[TranscriptSegment]:
-    """Parse WebVTT subtitle cues into deduplicated :class:`TranscriptSegment`s."""
+    """Parse WebVTT subtitle cues into rolling-deduplicated :class:`TranscriptSegment`s.
+
+    Handles YouTube auto-generated 2-line scrolling captions and 10ms freeze
+    cues without repeating each spoken line 2-3 times.
+    """
 
     segments: list[TranscriptSegment] = []
+    emitted_lines_tail: list[str] = []
     lines = vtt_text.splitlines()
     idx = 0
     while idx < len(lines):
@@ -158,14 +232,50 @@ def parse_vtt_subtitles(vtt_text: str) -> list[TranscriptSegment]:
         end = _parse_vtt_ts(m.group(5), m.group(6), m.group(7), m.group(8))
         idx += 1
         cue_lines: list[str] = []
-        while idx < len(lines) and lines[idx].strip():
-            clean = _TAG_RE.sub("", lines[idx]).strip()
+        while idx < len(lines) and lines[idx] != "":
+            clean = html.unescape(_TAG_RE.sub("", lines[idx]))
+            clean = " ".join(clean.split()).strip()
             if clean:
                 cue_lines.append(clean)
             idx += 1
-        text = " ".join(cue_lines).strip()
-        if text and (not segments or segments[-1].text != text):
-            segments.append(TranscriptSegment(start=round(start, 2), end=round(end, 2), text=text))
+        if not cue_lines:
+            continue
+
+        # Drop leading cue lines already emitted in the immediately preceding rolling cues.
+        recent_norm = {ln.casefold() for ln in emitted_lines_tail[-4:]}
+        fresh_lines: list[str] = []
+        for ln in cue_lines:
+            if not fresh_lines and ln.casefold() in recent_norm:
+                continue
+            fresh_lines.append(ln)
+        if not fresh_lines:
+            continue
+
+        text = " ".join(fresh_lines).strip()
+        if not text:
+            continue
+
+        if segments:
+            prev = segments[-1]
+            prev_cf = prev.text.casefold()
+            cur_cf = text.casefold()
+            if cur_cf == prev_cf:
+                continue
+            # Progressive word-by-word reveal of the same cue.
+            if cur_cf.startswith(prev_cf + " ") and (start - prev.end) <= 2.0:
+                segments[-1] = TranscriptSegment(start=prev.start, end=round(end, 2), text=text)
+                emitted_lines_tail.extend(fresh_lines)
+                continue
+            # Truncated echo of the cue we just emitted.
+            if prev_cf.startswith(cur_cf) and (start - prev.end) <= 1.0:
+                continue
+            trimmed = _strip_word_overlap(prev.text, text)
+            if not trimmed:
+                continue
+            text = trimmed
+
+        segments.append(TranscriptSegment(start=round(start, 2), end=round(end, 2), text=text))
+        emitted_lines_tail.extend(fresh_lines)
     return segments
 
 
@@ -221,6 +331,9 @@ def _spoken_en_match_to_chord(match: re.Match[str]) -> str | None:
         suffix = "maj7"
     elif qual_word == "major":
         suffix = ""
+    elif re.match(r"^seven(?:th)?\s*sus\s*([24])$", qual_word):
+        sus_n = re.search(r"([24])$", qual_word).group(1)  # type: ignore[union-attr]
+        suffix = f"7sus{sus_n}"
     elif qual_word.startswith("seven"):
         suffix = "7"
     elif qual_word in {"power chord", "five", "5"}:
@@ -243,6 +356,15 @@ def _spoken_en_match_to_chord(match: re.Match[str]) -> str | None:
     return chord if is_chord(chord) else None
 
 
+_PC_NAMES_FLAT = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
+_PC_NAMES_MINOR = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "G#", "A", "Bb", "B")
+_FAMILY_TO_PC = {
+    "C": 0, "B#": 0, "C#": 1, "Db": 1, "D": 2, "D#": 3, "Eb": 3,
+    "E": 4, "Fb": 4, "F": 5, "E#": 5, "F#": 6, "Gb": 6, "G": 7,
+    "G#": 8, "Ab": 8, "A": 9, "A#": 10, "Bb": 10, "B": 11, "Cb": 11,
+}
+
+
 def _base_chord_family(chord: str) -> str:
     """Normalize enharmonics and strip 7th/tensions for speech-vs-audio corroboration."""
 
@@ -256,11 +378,32 @@ def _base_chord_family(chord: str) -> str:
     return f"{root}{qual}"
 
 
+def _transpose_family(family: str, semitones: int) -> str:
+    if semitones == 0:
+        return family
+    is_minor = family.endswith("m")
+    root = family[:-1] if is_minor else family
+    pc = _FAMILY_TO_PC.get(root)
+    if pc is None:
+        return family
+    new_pc = (pc + semitones) % 12
+    names = _PC_NAMES_MINOR if is_minor else _PC_NAMES_FLAT
+    out_root = names[new_pc]
+    return _base_chord_family(f"{out_root}{'m' if is_minor else ''}")
+
+
 def corroborate_spoken_and_acoustic(
     tutorial_info: TutorialAnalysis | None,
     acoustic: AcousticAnalysis | None,
+    *,
+    capo_semitones: int | None = None,
 ) -> list[str]:
-    """Compare spoken transcript chords against acoustic audio estimates."""
+    """Compare spoken transcript chords against acoustic audio estimates.
+
+    Automatically transposes spoken chord shapes by ``capo`` semitones when a
+    capo is declared or detected in ``tutorial_info``, and flags likely
+    unmentioned capo / alternate-tuning offsets when raw corroboration is low.
+    """
 
     notes: list[str] = []
     if acoustic is None:
@@ -269,20 +412,53 @@ def corroborate_spoken_and_acoustic(
     if tutorial_info is None or not tutorial_info.chords or not acoustic.top_chords:
         return notes
 
+    capo = capo_semitones if capo_semitones is not None else (tutorial_info.capo or 0)
     spoken_unique = list(dict.fromkeys(ch for _, ch in tutorial_info.chords))
     acoustic_families = {_base_chord_family(ch) for ch in acoustic.top_chords}
-    spoken_families = {_base_chord_family(ch) for ch in spoken_unique}
+    shifted_map = {ch: _transpose_family(_base_chord_family(ch), capo) for ch in spoken_unique}
+    spoken_families = set(shifted_map.values())
 
-    corroborated = [ch for ch in spoken_unique if _base_chord_family(ch) in acoustic_families]
-    spoken_only = [ch for ch in spoken_unique if _base_chord_family(ch) not in acoustic_families]
+    corroborated = [ch for ch in spoken_unique if shifted_map[ch] in acoustic_families]
+    spoken_only = [ch for ch in spoken_unique if shifted_map[ch] not in acoustic_families]
     audio_only = [ch for ch in acoustic.top_chords if _base_chord_family(ch) not in spoken_families]
 
     if corroborated:
-        notes.append(f"Acordes corroborados (voz + audio): {', '.join(corroborated)}.")
+        if capo:
+            pairs = ", ".join(f"{ch} (→{shifted_map[ch]})" for ch in corroborated)
+            notes.append(
+                f"Acordes corroborados (voz + audio, transpuestos +{capo} semitonos por cejilla {capo}): {pairs}."
+            )
+        else:
+            notes.append(f"Acordes corroborados (voz + audio): {', '.join(corroborated)}.")
     if spoken_only:
         notes.append(f"Acordes solo nombrados en voz (verificar en grabación): {', '.join(spoken_only)}.")
     if audio_only:
         notes.append(f"Acordes solo estimados por audio (posible ruido o acordes de paso): {', '.join(audio_only[:6])}.")
+
+    # When no capo was declared and raw corroboration is weak (<50%), probe standard
+    # capo/alternate-tuning shifts (-2..+5 semitones) to surface hidden transpositions.
+    if capo == 0 and len(spoken_unique) >= 2 and (len(corroborated) / len(spoken_unique)) < 0.5:
+        best_delta = 0
+        best_hits: list[str] = []
+        for delta in (-2, -1, 1, 2, 3, 4, 5):
+            hits = [
+                ch for ch in spoken_unique
+                if _transpose_family(_base_chord_family(ch), delta) in acoustic_families
+            ]
+            if len(hits) > len(best_hits):
+                best_delta = delta
+                best_hits = hits
+        if (
+            best_delta != 0
+            and len(best_hits) >= len(corroborated) + 2
+            and (len(best_hits) / len(spoken_unique)) >= 0.6
+        ):
+            sign = f"+{best_delta}" if best_delta > 0 else str(best_delta)
+            hint = f"cejilla traste {best_delta}" if best_delta > 0 else f"afinación {abs(best_delta)} semitono(s) abajo"
+            notes.append(
+                f"Posible {hint} ({sign} semitonos) no declarada: al transponer coinciden "
+                f"{len(best_hits)}/{len(spoken_unique)} acordes con el audio ({', '.join(best_hits)})."
+            )
     return notes
 
 
@@ -301,13 +477,13 @@ def parse_tutorial_transcript(segments: list[TranscriptSegment]) -> TutorialAnal
         found_in_seg: list[tuple[int, str]] = []
         matched_spans: list[tuple[int, int]] = []
         for match in _SPOKEN_ES_CHORD_RE.finditer(seg.text):
-            # Guard against "la quinta" referring to the 5th guitar string ("la sexta, la quinta o la cuarta").
-            if (
-                match.group(1).lower() == "la"
-                and match.group(3).lower() == "quinta"
-                and _STRING_CONTEXT_RE.search(seg.text)
-            ):
-                continue
+            # Guard against "la quinta" referring to the 5th guitar string
+            # (e.g. "bajamos desde la quinta", "junto con la quinta", "la quinta al aire",
+            # "la sexta, la quinta o la cuarta").
+            if match.group(1).lower() == "la" and match.group(3).lower() == "quinta":
+                prefix = seg.text[: match.start()]
+                if _STRING_CONTEXT_RE.search(seg.text) or _STRING_PREP_BEFORE_LA_QUINTA_RE.search(prefix):
+                    continue
             chord = _spoken_es_match_to_chord(match)
             if chord:
                 found_in_seg.append((match.start(), chord))
@@ -334,6 +510,32 @@ def parse_tutorial_transcript(segments: list[TranscriptSegment]) -> TutorialAnal
             if chord:
                 found_in_seg.append((match.start(), chord))
                 matched_spans.append((match.start(), match.end()))
+        for match in _SPOKEN_EN_CONTEXT_RE.finditer(seg.text):
+            g_idx = 1 if match.group(1) else 3
+            start, end = match.start(g_idx), match.end(g_idx)
+            if any(s <= start < e or s < end <= e for s, e in matched_spans):
+                continue
+            root = match.group(g_idx)
+            # Avoid English "to A ..." unless explicitly followed by "chord"/"shape".
+            if root == "A" and g_idx == 1 and not re.match(r"\s+(?:chord|shape)\b", seg.text[end:], re.IGNORECASE):
+                continue
+            acc_word = (match.group(g_idx + 1) or "").lower()
+            acc = "#" if acc_word == "sharp" else ("b" if acc_word == "flat" else "")
+            chord = f"{root}{acc}"
+            if is_chord(chord):
+                found_in_seg.append((start, chord))
+                matched_spans.append((start, end))
+        for match in _SPOKEN_INLINE_SYMBOL_RE.finditer(seg.text):
+            start, end = match.start(1), match.end(1)
+            if any(s <= start < e or s < end <= e for s, e in matched_spans):
+                continue
+            token = match.group(1)
+            # Avoid English "I Am" / "6 Am" false positives.
+            if token == "Am" and re.search(r"(?:\bI|\d)\s+$", seg.text[:start]):
+                continue
+            if is_chord(token):
+                found_in_seg.append((start, token))
+                matched_spans.append((start, end))
         # If this segment already lists chords, also capture bare major chords like ", sol." or "y do".
         if found_in_seg:
             for match in _SPOKEN_ES_BARE_LIST_RE.finditer(seg.text):
@@ -365,7 +567,7 @@ def parse_tutorial_transcript(segments: list[TranscriptSegment]) -> TutorialAnal
         if capo is None:
             cm = _CAPO_SPOKEN_RE.search(seg.text)
             if cm:
-                val = cm.group(1).lower()
+                val = (cm.group(1) or cm.group(2) or cm.group(3) or "").lower()
                 capo = int(val) if val.isdigit() else _ORDINAL_MAP.get(val)
         if time_sig is None:
             tm = _TIME_SPOKEN_RE.search(seg.text)
@@ -469,34 +671,54 @@ def extract_audio_from_video(video_path: Path, wav_out: Path) -> bool:
     return _ensure_16k_wav(video_path, wav_out)
 
 
+def _get_whisper_model(model_size: str = "small"):
+    from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+
+    cache_key = (model_size, "cpu", "int8")
+    model = _WHISPER_MODEL_CACHE.get(cache_key)
+    if model is None:
+        model = WhisperModel(model_size, device="cpu", compute_type="int8")
+        _WHISPER_MODEL_CACHE[cache_key] = model
+    return model
+
+
 def _run_local_asr(
     path: Path,
     *,
     language: str = "es",
     timeout: int = 1800,
+    model_size: str = "small",
+    predecoded_samples=None,
 ) -> tuple[list[TranscriptSegment], list[IngestIssue]]:
     """Run local free ASR if available (faster-whisper, whisper CLI, or whisper-cli)."""
 
     # 1. Try Python faster_whisper if installed in the active environment.
     try:
-        from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+        model = _get_whisper_model(model_size)
+        audio_input: object = predecoded_samples
+        if audio_input is None:
+            # Always decode to 16kHz mono PCM WAV via ffmpeg -> numpy float32 so we
+            # support every media container and avoid PyAV version incompatibilities.
+            audio_input = str(path)
+            if path.suffix.lower() == ".wav":
+                try:
+                    audio_input = _load_wav_as_float32(path)
+                except (wave.Error, OSError):
+                    audio_input = str(path)
+            else:
+                with tempfile.TemporaryDirectory(prefix="songs-fw-wav-") as tmp:
+                    wav_tmp = Path(tmp) / "audio.wav"
+                    if _ensure_16k_wav(path, wav_tmp):
+                        audio_input = _load_wav_as_float32(wav_tmp)
 
-        # Always decode to 16kHz mono PCM WAV via ffmpeg -> numpy float32 so we
-        # support every media container and avoid PyAV version incompatibilities.
-        audio_input: object = str(path)
-        if path.suffix.lower() == ".wav":
-            try:
-                audio_input = _load_wav_as_float32(path)
-            except (wave.Error, OSError):
-                audio_input = str(path)
-        else:
-            with tempfile.TemporaryDirectory(prefix="songs-fw-wav-") as tmp:
-                wav_tmp = Path(tmp) / "audio.wav"
-                if _ensure_16k_wav(path, wav_tmp):
-                    audio_input = _load_wav_as_float32(wav_tmp)
-
-        model = WhisperModel("small", device="cpu", compute_type="int8")
-        raw_segments, _ = model.transcribe(audio_input, language=language[:2], vad_filter=True)
+        lang_code = language[:2].lower()
+        prompt = _MUSICAL_ASR_PROMPTS.get(lang_code, _MUSICAL_ASR_PROMPTS["en"])
+        raw_segments, _ = model.transcribe(
+            audio_input,
+            language=lang_code,
+            vad_filter=True,
+            initial_prompt=prompt,
+        )
         segments = [
             TranscriptSegment(start=round(s.start, 2), end=round(s.end, 2), text=s.text.strip())
             for s in raw_segments
@@ -506,7 +728,7 @@ def _run_local_asr(
             IngestIssue(
                 "warning",
                 "asr-draft",
-                f"transcripción generada con faster-whisper ({len(segments)} segmentos); revisar.",
+                f"transcripción generada con faster-whisper/{model_size} ({len(segments)} segmentos); revisar.",
                 path.name,
             )
         ]
@@ -580,10 +802,20 @@ def transcribe_media(
     *,
     language: str = "es",
     timeout: int = 1800,
+    model_size: str = "small",
+    predecoded_samples=None,
 ) -> tuple[list[TranscriptSegment], list[IngestIssue]]:
     """Transcribe an audio or video file locally (extracts 16kHz WAV when given video)."""
 
     path = Path(path)
+    if predecoded_samples is not None:
+        return _run_local_asr(
+            path,
+            language=language,
+            timeout=timeout,
+            model_size=model_size,
+            predecoded_samples=predecoded_samples,
+        )
     if path.suffix.lower() in _VIDEO_EXTS:
         with tempfile.TemporaryDirectory(prefix="songs-vid-audio-") as tmp:
             wav_path = Path(tmp) / f"{path.stem}.wav"
@@ -596,11 +828,13 @@ def transcribe_media(
                         path.name,
                     )
                 ]
-            segments, issues = _run_local_asr(wav_path, language=language, timeout=timeout)
+            segments, issues = _run_local_asr(
+                wav_path, language=language, timeout=timeout, model_size=model_size
+            )
             # Re-point issue locations to original video filename.
             fixed = [IngestIssue(i.severity, i.code, i.message, path.name) for i in issues]
             return segments, fixed
-    return _run_local_asr(path, language=language, timeout=timeout)
+    return _run_local_asr(path, language=language, timeout=timeout, model_size=model_size)
 
 
 def ingest_audio_file(
@@ -608,10 +842,32 @@ def ingest_audio_file(
     *,
     language: str = "es",
     asr_timeout: int = 1800,
+    asr_model: str = "small",
     acoustic_analysis: bool = True,
 ) -> ExtractionResult:
     tags = _probe_audio_metadata(path)
-    segments, issues = transcribe_media(path, language=language, timeout=asr_timeout)
+
+    # Decode audio at most once and reuse across ASR, acoustic chords and pitch voicings.
+    decoded_samples = None
+    total_dur = 0.0
+    was_truncated = False
+    if acoustic_analysis:
+        try:
+            import numpy  # noqa: F401
+
+            decoded_samples, total_dur, was_truncated, _ = decode_audio_to_float32_16k(
+                path, max_duration_s=1800
+            )
+        except ImportError:
+            decoded_samples = None
+
+    segments, issues = transcribe_media(
+        path,
+        language=language,
+        timeout=asr_timeout,
+        model_size=asr_model,
+        predecoded_samples=decoded_samples if (decoded_samples is not None and not was_truncated) else None,
+    )
 
     title = tags.get("title") or path.stem.replace("_", " ").replace("+", " ").strip()
     artist = tags.get("artist") or tags.get("album_artist")
@@ -649,11 +905,27 @@ def ingest_audio_file(
     acoustic: AcousticAnalysis | None = None
     if acoustic_analysis:
         speech_spans = [(s.start, s.end) for s in segments]
-        acoustic = analyze_audio_file(path, speech_intervals=speech_spans)
+        acoustic = analyze_audio_file(
+            path,
+            speech_intervals=speech_spans,
+            samples=decoded_samples,
+            total_duration_s=total_dur,
+            truncated=was_truncated,
+        )
         if acoustic is not None:
             notes.extend(corroborate_spoken_and_acoustic(analysis, acoustic))
             if analysis is not None and analysis.chords:
-                notes.extend(estimate_voicings_for_spoken_chords(path, analysis.chords))
+                notes.extend(
+                    estimate_voicings_for_spoken_chords(
+                        path,
+                        analysis.chords,
+                        samples=decoded_samples,
+                        tuning_cents=acoustic.tuning_offset_cents,
+                        speech_intervals=speech_spans,
+                        acoustic=acoustic,
+                        capo=capo or 0,
+                    )
+                )
             if acoustic.estimated_key and acoustic.key_confidence >= 0.45:
                 key_est = acoustic.estimated_key
             if acoustic.warning:

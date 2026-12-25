@@ -15,15 +15,17 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..metrics import ARIAL, MONOSPACE, Layout, LayoutError, get_layout
+from ..metrics import ARIAL, CALIBRI, MONOSPACE, TIMES_NEW_ROMAN, Layout, LayoutError, get_layout
 from ..sheet import parse_sheet
 from .contract import IngestError, IngestIssue
 from .tools import run_tool, tool_path
 
-_CANDIDATES: tuple[Layout, ...] = (MONOSPACE, ARIAL)
+_CANDIDATES: tuple[Layout, ...] = (MONOSPACE, ARIAL, CALIBRI, TIMES_NEW_ROMAN)
 _COLLISION_WARNING = "compite"
 
-_PROPORTIONAL_FONT_HINTS = ("arial", "helvetica", "liberation sans", "calibri", "roboto", "sans")
+_ARIAL_FONT_HINTS = ("arial", "helvetica", "liberation sans")
+_CALIBRI_FONT_HINTS = ("calibri", "carlito")
+_TIMES_FONT_HINTS = ("times new roman", "times", "liberation serif")
 _MONOSPACE_FONT_HINTS = ("courier", "consolas", "mono", "menlo", "monaco", "fira code", "inconsolata")
 
 
@@ -42,7 +44,13 @@ def _map_font_family(font_name: str) -> str | None:
     lower = font_name.strip().lower()
     if any(hint in lower for hint in _MONOSPACE_FONT_HINTS):
         return "monospace"
-    if any(hint in lower for hint in _PROPORTIONAL_FONT_HINTS):
+    if any(hint in lower for hint in _CALIBRI_FONT_HINTS):
+        return "Calibri"
+    if any(hint in lower for hint in _TIMES_FONT_HINTS):
+        return "Times New Roman"
+    if any(hint in lower for hint in _ARIAL_FONT_HINTS):
+        if "bold" in lower:
+            return "Arial Bold"
         return "Arial"
     return None
 
@@ -98,9 +106,9 @@ def _score_layout(text: str, layout: Layout) -> float:
     )
     if not placements:
         return 0.0
-    # Normalize distance by each layout's typical character width so narrower
+    # Normalize distance by each layout's typical lowercase 'a' width so narrower
     # proportional glyphs do not get an artificial advantage over monospace.
-    unit = 0.5562 if layout.is_proportional else layout.monospace_width
+    unit = layout.char_width("a") if layout.is_proportional else layout.monospace_width
     mean_norm_distance = sum(chord.distance / unit for chord in placements) / len(placements)
     far = sum(1 for chord in placements if chord.distance > 0.75)
     # In the true layout, chords fall on word boundaries (offset == 0) far more

@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .ingest.contract import document_from_dict, normalize_text
+from .ingest.contract import document_from_dict, normalize_match_key
 from .ingest.tab_search import render_search_markdown, search_tabs
 from .model import ModelError, load_song
 
@@ -80,7 +80,9 @@ def _index_doc_lines(doc: Any) -> dict[str, tuple[str, list[str]]]:
             continue
         for line in sec.lines:
             if line.text.strip():
-                key = normalize_text(line.text)
+                key = normalize_match_key(line.text)
+                if not key:
+                    continue
                 chords = [c.chord for c in line.chords]
                 indexed.setdefault(key, (line.text, chords))
     return indexed

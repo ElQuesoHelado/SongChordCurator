@@ -20,7 +20,7 @@ from .contract import (
     LineDraft,
     SectionDraft,
     SourceExtraction,
-    normalize_text,
+    normalize_match_key,
     slugify,
 )
 
@@ -43,6 +43,11 @@ class ReconciledDraft:
     primary_source_id: str | None
     conflicts: tuple[str, ...]
     review_items: tuple[str, ...]
+
+
+_SPOKEN_OR_AUDIO_ADAPTERS = {"audio", "youtube-spoken", "video-spoken"}
+_VIDEO_ADAPTERS = {"youtube-video", "video-overlay"}
+_LOWER_PRIORITY_ADAPTERS = _SPOKEN_OR_AUDIO_ADAPTERS | _VIDEO_ADAPTERS | {"pdf-score", "guitar-pro"}
 
 
 def _score_extraction(ext: SourceExtraction) -> int:
@@ -70,7 +75,14 @@ def _score_extraction(ext: SourceExtraction) -> int:
     )
 
     score = vocal_chord_lines * 100 + inst_chords * 8 + tab_lines * 2 + lyric_only_lines
-    if ext.adapter in {"youtube-video", "youtube-spoken", "video-overlay", "video-spoken", "audio", "pdf-score"}:
+    if ext.adapter not in _LOWER_PRIORITY_ADAPTERS and vocal_chord_lines > 0:
+        # Text/Markdown/ChordPro/DOCX sheets with vocal lyrics+chords always outrank
+        # audio estimates, spoken tutorials, video overlays and score PDFs.
+        score += 100_000
+    elif ext.adapter in {"pdf-score", "guitar-pro"} and (inst_chords > 0 or tab_lines > 0):
+        # A real score/tab PDF or Guitar Pro file always outranks acoustic audio / spoken estimates.
+        score += 25_000 if ext.adapter == "guitar-pro" else 20_000
+    if ext.adapter in _LOWER_PRIORITY_ADAPTERS:
         score -= 40
     if any(issue.code in {"video-ocr-draft", "pdf-ocr-used", "asr-draft"} for issue in ext.issues):
         score -= 25
@@ -110,7 +122,9 @@ def _index_lines_by_text(doc: ExtractedDocument) -> dict[str, list[LineDraft]]:
             continue
         for line in sec.lines:
             if line.text.strip() and line.chords:
-                index.setdefault(normalize_text(line.text), []).append(line)
+                key = normalize_match_key(line.text)
+                if key:
+                    index.setdefault(key, []).append(line)
     return index
 
 
@@ -285,18 +299,34 @@ def reconcile_extractions(
 
     # Combine sections: take primary sections; if primary is lyrics-only and a secondary
     # has chords/tabs, append the secondary's instrumental/tab sections as evidence.
+    # Always collect tab sections from ALL secondary sources even when primary has chords.
     raw_sections: list[SectionDraft] = list(primary.document.sections)
+    existing_sigs = {_section_signature(sec) for sec in raw_sections}
     if not primary.document.has_chords:
         for sec_ext in secondaries:
             if sec_ext.document.has_chords or sec_ext.document.has_tabs:
                 for sec in sec_ext.document.sections:
                     if sec.instrumental or sec.kind == "tab" or any(l.chords for l in sec.lines):
-                        raw_sections.append(sec)
+                        sig = _section_signature(sec)
+                        if sig not in existing_sigs:
+                            raw_sections.append(sec)
+                            existing_sigs.add(sig)
                 review_items.append(
                     f"La fuente '{primary.source.id}' solo aportó letra y '{sec_ext.source.id}' aportó acordes/tabs; "
                     "alinear manualmente antes de publicar."
                 )
                 break
+
+    for sec_ext in secondaries:
+        for sec in sec_ext.document.sections:
+            if sec.kind == "tab" and sec.tab:
+                sig = _section_signature(sec)
+                if sig not in existing_sigs:
+                    raw_sections.append(sec)
+                    existing_sigs.add(sig)
+                    review_items.append(
+                        f"Se incorporó la tablatura '{sec.label}' desde la fuente secundaria '{sec_ext.source.id}'."
+                    )
 
     # Filter out vocal sections that have zero chords at all when building a playable chart.
     has_any_chords_or_tabs = any(
@@ -431,7 +461,7 @@ def reconcile_extractions(
                 if not tokens:
                     continue
                 resolved = _dedup_positions(line.chords, tokens, review_items, text)
-                norm = normalize_text(text)
+                norm = normalize_match_key(text)
                 alt_entries = alt_chords_by_line.get(norm, [])
                 anchors_yaml: list[dict[str, Any]] = []
                 for pos_idx, (chord, before, offset) in enumerate(resolved):
@@ -463,16 +493,24 @@ def reconcile_extractions(
         order_yaml.append(order_entry)
 
     # Choose strict vs advisory alignment policy honestly:
-    # strict when primary is a clean text/markdown/chordpro/docx sheet with 0 warnings and no lyric sanitization changes;
-    # advisory when OCR/ASR/score warnings or cross-source conflicts require human curation first.
-    primary_has_issues = bool(primary.issues) or bool(conflicts) or primary.adapter in {
-        "youtube-video",
-        "youtube-spoken",
-        "video-overlay",
-        "video-spoken",
-        "audio",
-        "pdf-score",
-    }
+    # strict when primary is a clean text/markdown/chordpro/docx sheet with vocal lyrics, 0 warnings and no conflicts;
+    # advisory when OCR/ASR/score/GP warnings, missing vocal lyrics, or cross-source conflicts require human curation first.
+    has_vocal_lyrics = any("lyrics" in sec for sec in sections_yaml.values())
+    primary_has_issues = (
+        bool(primary.issues)
+        or bool(conflicts)
+        or not has_vocal_lyrics
+        or primary.adapter
+        in {
+            "youtube-video",
+            "youtube-spoken",
+            "video-overlay",
+            "video-spoken",
+            "audio",
+            "pdf-score",
+            "guitar-pro",
+        }
+    )
     alignment_mode = "advisory" if primary_has_issues else "strict"
     version_notes = [
         f"Borrador generado automáticamente desde '{primary.source.id}' (adaptador: {primary.adapter}).",
@@ -485,6 +523,20 @@ def reconcile_extractions(
     if not review_items:
         review_items.append("Verificar alineación visual y auditiva en Campfire.")
 
+    # Collect valid Campfire {define: ...} chord diagrams extracted from Guitar Pro / score sources.
+    collected_defines: list[str] = []
+    seen_define_chords: set[str] = set()
+    for ext in ranked:
+        raw_defs = ext.document.metadata.get("defines", "")
+        for spec in raw_defs.splitlines():
+            cleaned_spec = " ".join(spec.split())
+            if not cleaned_spec:
+                continue
+            cname = cleaned_spec.split(None, 1)[0]
+            if cname not in seen_define_chords:
+                seen_define_chords.add(cname)
+                collected_defines.append(cleaned_spec)
+
     lang_label = _LANGUAGE_LABELS.get(language, language.upper())
     version_dict: dict[str, Any] = {
         "song_id": song_id,
@@ -496,6 +548,7 @@ def reconcile_extractions(
         "capo": resolved_capo,
         "default_variant": default_variant,
         "alignment": alignment_mode,
+        **({"defines": collected_defines} if collected_defines else {}),
         "variants": variants_yaml,
         "lyric_tracks": {language: {"label": lang_label}},
         "sections": sections_yaml,

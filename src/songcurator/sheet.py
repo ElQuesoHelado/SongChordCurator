@@ -67,8 +67,9 @@ _AMBIGUOUS_LATIN_WORDS = {"do", "re", "mi", "fa", "la", "si"}
 
 _TOKEN_RE = re.compile(r"\S+")
 _PAREN_NOTE_RE = re.compile(r"^\s*\(.*\)\s*$")
+_TRAILING_CHORD_NOTE_RE = re.compile(r"\s+\([^()]{1,48}\)\s*$")
 _REPEAT_TOKEN_RE = re.compile(r"^(?:x\d+|\d+x|\(x\d+\)|\(\d+x\)|\(to\s+fade\)|to\s+fade)$", re.IGNORECASE)
-_BAR_TOKENS = {"|", "||", "|:", ":|", "-", "–", "—", "/", "%"}
+_BAR_TOKENS = {"|", "||", "|:", ":|", "-", "–", "—", "/", "//", "%"}
 _TAB_LINE_RE = re.compile(r"^\s*[eBGDAEabgd]?\s*\|[-0-9hHpPbBrR/\\~^xX*()|.\s]{4,}\|\s*$")
 _MD_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.+?)\s*$")
 
@@ -213,8 +214,15 @@ def _tokens(text: str) -> list[tuple[str, int, int]]:
     return [(match.group(0), match.start(), match.end()) for match in _TOKEN_RE.finditer(text)]
 
 
+def _strip_trailing_chord_note(line: str) -> str:
+    """Strip a trailing parenthetical performance note (e.g. '  (rasgueo lento)') without shifting chord columns."""
+
+    return _TRAILING_CHORD_NOTE_RE.sub("", line)
+
+
 def _chord_tokens(line: str, *, allow_latin: bool = False) -> list[tuple[str, int]]:
-    raw = [(match.group(0), match.start()) for match in _TOKEN_RE.finditer(line)]
+    clean_line = _strip_trailing_chord_note(line)
+    raw = [(match.group(0), match.start()) for match in _TOKEN_RE.finditer(clean_line)]
     result: list[tuple[str, int]] = []
     for token, pos in raw:
         if token in _BAR_TOKENS:
@@ -231,7 +239,8 @@ def _chord_tokens(line: str, *, allow_latin: bool = False) -> list[tuple[str, in
 def _is_chord_line(line: str, *, allow_repeat_suffix: bool = False) -> bool:
     if not line.strip():
         return False
-    raw_tokens = [match.group(0) for match in _TOKEN_RE.finditer(line)]
+    clean_line = _strip_trailing_chord_note(line)
+    raw_tokens = [match.group(0) for match in _TOKEN_RE.finditer(clean_line)]
     if not raw_tokens:
         return False
 

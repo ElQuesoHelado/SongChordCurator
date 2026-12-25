@@ -15,3 +15,12 @@ dist/
 .DS_Store
 *.swp
 *.swo
+
+# Biblioteca local de canciones y planes de curación (conservar el piloto odiame)
+songs/*
+!songs/odiame/
+exports-campfire/
+plan.yaml
+plan-*.yaml
+plan.md
+plan-*.md

@@ -110,7 +110,12 @@ def _is_score_or_tab_pdf(fonts: list[str], text: str) -> bool:
     return numeric_tab_lines >= 6
 
 
-def _extract_score_pdf_chords(text: str, *, fallback_title: str | None) -> ExtractedDocument:
+def _extract_score_pdf_chords(
+    text: str,
+    *,
+    fallback_title: str | None,
+    bbox_xml: str | None = None,
+) -> ExtractedDocument:
     """Extract metadata and chord progressions from a Guitar Pro / score PDF."""
 
     lines = text.splitlines()
@@ -181,17 +186,45 @@ def _extract_score_pdf_chords(text: str, *, fallback_title: str | None) -> Extra
             )
         )
 
+    from ..tablature import parse_pdf_bbox_xml, parse_pdf_tab_text, render_ascii_tab
+
+    tab_track = None
+    if bbox_xml:
+        cand_track = parse_pdf_bbox_xml(bbox_xml, title=title or fallback_title, artist=artist)
+        if cand_track.measures and any(m.beats for m in cand_track.measures):
+            tab_track = cand_track
+    if tab_track is None:
+        tab_track = parse_pdf_tab_text(text, title=title or fallback_title, artist=artist)
+    if tab_track.measures:
+        ascii_lines = tuple(render_ascii_tab(tab_track).splitlines())
+        while ascii_lines and not ascii_lines[0].strip():
+            ascii_lines = ascii_lines[1:]
+        while ascii_lines and not ascii_lines[-1].strip():
+            ascii_lines = ascii_lines[:-1]
+        if ascii_lines:
+            sections.append(
+                SectionDraft(
+                    label="Tablatura extraída del PDF",
+                    kind="tab",
+                    tab=ascii_lines,
+                )
+            )
+    tempo = str(tab_track.tempo) if tab_track.tempo is not None else None
+    if capo is None and tab_track.capo is not None:
+        capo = tab_track.capo
+
     notes.append(
         "PDF identificado como partitura/tablatura (p. ej. Guitar Pro). "
-        "Se extrajeron metadatos y símbolos de acorde; la tablatura detallada requiere revisión o carril GP5/alphaTex."
+        "Se extrajeron metadatos, símbolos de acorde y tablatura por coordenadas exactas; revisar duraciones y letra."
     )
     return ExtractedDocument(
         title=title or fallback_title,
         artist=artist,
+        tempo=tempo,
         capo=capo,
         sections=tuple(sections),
         notes=tuple(notes),
-        metadata={"pdf_kind": "score-tab"},
+        metadata={"pdf_kind": "score-tab", "measures": str(len(tab_track.measures))},
     )
 
 
@@ -199,6 +232,10 @@ def _guess_pdf_layout(fonts: list[str]) -> str | None:
     lower_fonts = [font.lower() for font in fonts]
     if any("courier" in f or "mono" in f or "consolas" in f for f in lower_fonts):
         return "monospace"
+    if any("calibri" in f or "carlito" in f for f in lower_fonts):
+        return "Calibri"
+    if any("times" in f or "liberationserif" in f or "liberation serif" in f for f in lower_fonts):
+        return "Times New Roman"
     if any("arial" in f or "helvetica" in f or "liberation" in f for f in lower_fonts):
         return "Arial"
     return None
@@ -222,7 +259,9 @@ def ingest_pdf_file(
 
     fallback_title = path.stem.replace("_", " ").replace("+", " ").strip()
     if _is_score_or_tab_pdf(fonts, text):
-        doc = _extract_score_pdf_chords(text, fallback_title=fallback_title or None)
+        bbox_res = run_tool(["pdftotext", "-bbox-layout", str(path), "-"], timeout=60, check=False)
+        bbox_xml = bbox_res.stdout if bbox_res.returncode == 0 and bbox_res.stdout.strip() else None
+        doc = _extract_score_pdf_chords(text, fallback_title=fallback_title or None, bbox_xml=bbox_xml)
         issues.append(
             IngestIssue(
                 "warning",

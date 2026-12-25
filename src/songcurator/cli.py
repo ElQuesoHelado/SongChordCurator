@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import shutil
 import sys
 from pathlib import Path
 
@@ -27,6 +28,7 @@ from .model import ModelError, load_song
 from .review import generate_review_proposal
 from .sheet import parse_sheet
 from .tablature import parse_tablature_file, render_alphatex, render_ascii_tab
+from .validate import campfire_readiness
 
 
 def _print_issues(issues) -> None:
@@ -140,6 +142,66 @@ def _cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_export_campfire(args: argparse.Namespace) -> int:
+    songs_dir = Path(args.songs_dir)
+    out_dir = Path(args.out)
+    include_drafts = bool(args.include_drafts)
+    if not songs_dir.is_dir():
+        print(f"[error] No existe el directorio: {songs_dir}", file=sys.stderr)
+        return 2
+
+    if include_drafts:
+        print("[aviso] --include-drafts activo: se incluyen borradores que pasan con 0 errores (pueden tener advertencias o pendientes de review).")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    exported_names: set[str] = set()
+    exported_songs = 0
+    retained: list[tuple[str, list[str]]] = []
+
+    for song_yaml in sorted(songs_dir.glob("*/song.yaml")):
+        song_dir = song_yaml.parent
+        try:
+            song, issues, _ = check_song(song_dir)
+        except ModelError as exc:
+            retained.append((song_dir.name, [f"error de modelo: {exc}"]))
+            continue
+
+        ready, reasons = campfire_readiness(song, issues)
+        errors = sum(1 for issue in issues if issue.severity == "error")
+        eligible = (errors == 0) if include_drafts else ready
+        if not eligible:
+            retained.append((song.id, reasons or [f"{errors} error(es)"]))
+            continue
+
+        cho_files = sorted((song_dir / "exports").glob("*.cho")) if (song_dir / "exports").is_dir() else []
+        if not cho_files:
+            retained.append((song.id, ["sin archivos exports/*.cho (ejecutar songs build)"]))
+            continue
+
+        for cho_file in cho_files:
+            shutil.copy2(cho_file, out_dir / cho_file.name)
+            exported_names.add(cho_file.name)
+        exported_songs += 1
+
+    removed = 0
+    for stale in sorted(out_dir.glob("*.cho")):
+        if stale.name not in exported_names:
+            stale.unlink()
+            removed += 1
+
+    print(
+        f"Exportación a Campfire ({out_dir}): {exported_songs} canción(es), "
+        f"{len(exported_names)} archivo(s) .cho exportado(s)."
+    )
+    if removed:
+        print(f"Archivos .cho obsoletos eliminados de {out_dir}: {removed}.")
+    if retained:
+        print(f"Canciones retenidas ({len(retained)}):")
+        for song_id, reasons in retained:
+            print(f"  - {song_id}: {', '.join(reasons)}")
+    return 0
+
+
 def _cmd_ingest(args: argparse.Namespace) -> int:
     options = IngestOptions(
         language=args.language,
@@ -147,6 +209,8 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
         video_ocr=not args.no_ocr,
         ocr_interval=args.ocr_interval,
         ocr_crop=args.ocr_crop,
+        ocr_engine=args.ocr_engine,
+        asr_model=args.asr_model,
     )
     try:
         summary = ingest_song(
@@ -200,6 +264,8 @@ def _cmd_ingest_bulk(args: argparse.Namespace) -> int:
         video_ocr=not args.no_ocr,
         ocr_interval=args.ocr_interval,
         ocr_crop=args.ocr_crop,
+        ocr_engine=args.ocr_engine,
+        asr_model=args.asr_model,
     )
     try:
         report = ingest_bulk(
@@ -302,6 +368,8 @@ def _cmd_add_source(args: argparse.Namespace) -> int:
         video_ocr=not args.no_ocr,
         ocr_interval=args.ocr_interval,
         ocr_crop=args.ocr_crop,
+        ocr_engine=args.ocr_engine,
+        asr_model=args.asr_model,
     )
     try:
         added = add_sources_to_song(Path(args.song_dir), args.inputs, options=options)
@@ -420,6 +488,19 @@ def build_parser() -> argparse.ArgumentParser:
     list_parser.add_argument("songs_dir", nargs="?", default="songs", help="directorio raíz (por defecto: songs)")
     list_parser.set_defaults(func=_cmd_list)
 
+    export_cf_parser = subparsers.add_parser(
+        "export-campfire",
+        help="copia únicamente los .cho listos para Campfire a un directorio limpio",
+    )
+    export_cf_parser.add_argument("songs_dir", help="directorio raíz de canciones (p. ej. songs)")
+    export_cf_parser.add_argument("--out", required=True, help="directorio destino limpio para Campfire")
+    export_cf_parser.add_argument(
+        "--include-drafts",
+        action="store_true",
+        help="incluir borradores que pasen con 0 errores aunque tengan advertencias o pendientes de review",
+    )
+    export_cf_parser.set_defaults(func=_cmd_export_campfire)
+
     ingest_parser = subparsers.add_parser(
         "ingest",
         help="ingesta una o varias fuentes de cualquier formato (txt, md, cho, docx, pdf, web, YouTube, video, audio)",
@@ -438,6 +519,17 @@ def build_parser() -> argparse.ArgumentParser:
     ingest_parser.add_argument(
         "--ocr-crop",
         help="región de recorte OCR en video ('bottom', 'top', 'left', 'right', 'full' o 'w:h:x:y')",
+    )
+    ingest_parser.add_argument(
+        "--ocr-engine",
+        choices=["auto", "tesseract", "rapidocr"],
+        default="auto",
+        help="motor OCR local para overlays de video (por defecto: auto)",
+    )
+    ingest_parser.add_argument(
+        "--asr-model",
+        default="small",
+        help="modelo local de faster-whisper (p. ej. tiny, base, small, medium; por defecto: small)",
     )
     ingest_parser.add_argument("--build", action="store_true", help="ejecutar build automáticamente si no hay errores")
     ingest_parser.add_argument("--force", action="store_true", help="reemplazar directorio existente con el mismo id")
@@ -489,6 +581,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--ocr-crop",
         help="región de recorte OCR en video ('bottom', 'top', 'left', 'right', 'full' o 'w:h:x:y')",
     )
+    bulk_parser.add_argument(
+        "--ocr-engine",
+        choices=["auto", "tesseract", "rapidocr"],
+        default="auto",
+        help="motor OCR local para overlays de video (por defecto: auto)",
+    )
+    bulk_parser.add_argument(
+        "--asr-model",
+        default="small",
+        help="modelo local de faster-whisper (p. ej. tiny, base, small, medium; por defecto: small)",
+    )
     bulk_parser.add_argument("--force", action="store_true", help="re-importar canciones cuyo directorio ya exista")
     bulk_parser.add_argument("--report", help="guardar el reporte Markdown del lote en un archivo")
     bulk_parser.set_defaults(func=_cmd_ingest_bulk)
@@ -533,6 +636,17 @@ def build_parser() -> argparse.ArgumentParser:
     add_parser.add_argument("--language", default="es", help="idioma de la fuente (por defecto: es)")
     add_parser.add_argument("--layout", help="forzar layout tipográfico ('Arial' o 'monospace')")
     add_parser.add_argument("--no-ocr", action="store_true", help="omitir OCR de overlay en video")
+    add_parser.add_argument(
+        "--ocr-engine",
+        choices=["auto", "tesseract", "rapidocr"],
+        default="auto",
+        help="motor OCR local para overlays de video (por defecto: auto)",
+    )
+    add_parser.add_argument(
+        "--asr-model",
+        default="small",
+        help="modelo local de faster-whisper (p. ej. tiny, base, small, medium; por defecto: small)",
+    )
     add_parser.add_argument("--ocr-interval", type=float, default=2.0, help="intervalo OCR en segundos")
     add_parser.add_argument(
         "--ocr-crop",

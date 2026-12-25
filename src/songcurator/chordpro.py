@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+from urllib.parse import urlparse
 
-from .model import ChordEvent, LyricLine, ModelError, Song, Version
+from .model import ChordEvent, LyricLine, ModelError, Song, Source, Version
 
 _TOKEN_RE = re.compile(r"\S+")
+_VIDEO_HOSTS = ("youtube.com", "youtu.be", "vimeo.com")
 SECTION_DIRECTIVES = {
     "verse": ("start_of_verse", "end_of_verse"),
     "chorus": ("start_of_chorus", "end_of_chorus"),
@@ -54,6 +56,61 @@ def _render_line(line: LyricLine, events: dict[str, ChordEvent], variant_id: str
     return "".join(rendered)
 
 
+def is_http_url(url: str) -> bool:
+    """Return True if ``url`` is a syntactically valid http(s) URL."""
+
+    parsed = urlparse(url.strip())
+    return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
+
+
+def _is_video_source(source: Source) -> bool:
+    if not source.url or not is_http_url(source.url):
+        return False
+    if source.kind.lower().startswith("video"):
+        return True
+    host = (urlparse(source.url.strip()).hostname or "").lower()
+    return any(host == domain or host.endswith(f".{domain}") for domain in _VIDEO_HOSTS)
+
+
+def _collect_video_links(song: Song, version: Version) -> list[tuple[str, str]]:
+    """Return deduplicated ``(url, cleaned_title)`` pairs prioritizing ``version.sources``."""
+
+    by_id = song.sources_by_id
+    ordered_sources: list[Source] = []
+    for source_id in version.sources:
+        source = by_id.get(source_id)
+        if source is not None:
+            ordered_sources.append(source)
+    ordered_sources.extend(song.sources)
+
+    seen_urls: set[str] = set()
+    links: list[tuple[str, str]] = []
+    for source in ordered_sources:
+        if not source.url or not _is_video_source(source):
+            continue
+        url = source.url.strip()
+        if url in seen_urls:
+            continue
+        seen_urls.add(url)
+        # Campfire ChordProLinks.kt: strip braces and collapse whitespace/newlines.
+        cleaned_title = " ".join(source.title.replace("{", "").replace("}", "").split())
+        links.append((url, cleaned_title))
+    return links
+
+
+def _merge_defines(version_defines: list[str], variant_defines: list[str]) -> list[str]:
+    """Merge version- and variant-level ``define`` specs, variant winning per chord."""
+
+    merged: dict[str, str] = {}
+    for raw in (*version_defines, *variant_defines):
+        cleaned = " ".join(raw.split())
+        if not cleaned:
+            continue
+        chord_name = cleaned.split(None, 1)[0]
+        merged[chord_name] = cleaned
+    return list(merged.values())
+
+
 def _render_instrumental_chords(chords: list[ChordEvent], variant_id: str) -> list[str]:
     names = [f"[{event.chords[variant_id]}]" for event in chords]
     lines: list[str] = []
@@ -96,6 +153,13 @@ def render_chordpro(song: Song, version: Version, variant_id: str, language: str
         lines.append(f"{{tempo: {version.tempo}}}")
     if version.capo:
         lines.append(f"{{capo: {version.capo}}}")
+    for url, title in _collect_video_links(song, version):
+        if title:
+            lines.append(f"{{meta: link {url} {title}}}")
+        else:
+            lines.append(f"{{meta: link {url}}}")
+    for define_spec in _merge_defines(version.defines, variant.defines):
+        lines.append(f"{{define: {define_spec}}}")
     comment = variant.label if not variant.description else f"{variant.label}: {variant.description}"
     comment = " ".join(comment.split())
     lines.append(f"{{comment: {comment}}}")

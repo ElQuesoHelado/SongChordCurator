@@ -224,6 +224,7 @@ class Variant:
     id: str
     label: str
     description: str | None = None
+    defines: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, variant_id: str, raw: Any, where: str) -> "Variant":
@@ -232,6 +233,10 @@ class Variant:
             id=_text(variant_id, f"{where}.id"),
             label=_text(data.get("label"), f"{where}.label"),
             description=_optional_text(data.get("description"), f"{where}.description"),
+            defines=[
+                _text(item, f"{where}.defines[{index}]")
+                for index, item in enumerate(_list(data.get("defines"), f"{where}.defines"))
+            ],
         )
 
 
@@ -253,6 +258,8 @@ class Version:
     review: list[str]
     alignment: str = "strict"
     tempo: str | None = None
+    instrumental: bool = False
+    defines: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, raw: Any, where: str) -> "Version":
@@ -288,6 +295,13 @@ class Version:
             tempo = str(tempo_raw)
         else:
             tempo = _optional_text(tempo_raw, f"{where}.tempo")
+        if "instrumental" in data:
+            instrumental_raw = data["instrumental"]
+            if not isinstance(instrumental_raw, bool):
+                raise ModelError(f"{where}.instrumental: se esperaba un booleano (true/false)")
+            instrumental = instrumental_raw
+        else:
+            instrumental = False
 
         return cls(
             song_id=_text(data.get("song_id"), f"{where}.song_id"),
@@ -309,6 +323,11 @@ class Version:
             review=[_text(item, f"{where}.review") for item in _list(data.get("review"), f"{where}.review")],
             alignment=_text(data.get("alignment", "strict"), f"{where}.alignment"),
             tempo=tempo,
+            instrumental=instrumental,
+            defines=[
+                _text(item, f"{where}.defines[{index}]")
+                for index, item in enumerate(_list(data.get("defines"), f"{where}.defines"))
+            ],
         )
 
 
